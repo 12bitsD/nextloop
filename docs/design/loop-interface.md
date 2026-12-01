@@ -105,6 +105,7 @@ See [Directory-based SkillRegistry](skills.md).
 
 ## Related documents
 
+- [Plan mode and goal loops in outer layers](outer-policies.md)
 - [DSH-aligned AgentLoop](agent-loop.md)
 - [ReAct execution protocol](react-protocol.md)
 - [ContextBuilder](context-builder.md)
