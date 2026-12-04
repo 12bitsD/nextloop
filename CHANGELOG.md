@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 - 2026-12-04
 
 ### Added
 
@@ -42,6 +42,12 @@
 - **CE-2 (high)**: shared resource locks are holder-tracked per `operation_id`; reconciling one holder no longer releases a resource still held by another uncertain operation.
 - **CE-3..CE-9**: `max_parallel_tools <= 0` fails at config construction instead of silently dropping Tool Results; SQLite tail duplicate `event_id` raises `InvariantViolation` matching Memory; `SessionExecution.append_locked` never rewinds `seq` on idempotent replay; `TraceProjector.seed()` ignores events at or below its watermark; post-Compaction capacity checks include in-flight inbox steers; Approval expiry is re-evaluated inside atomic checked-attach.
 - **Parallel batch orphan drain**: when one parallel Tool raises an unexpected runtime exception, `BatchExecutor` now cancels and drains in-flight sibling tasks before propagating, so background Tools never keep executing after the Turn aborts or during recovery.
+
+### Verified
+
+- 998 offline tests (plus 1 `flaky` scheduling test), 9 property/mutation modules, and the zero-dependency formal model checker (56,985 states / 60,059 transitions, 10 historical-bug mutations killed).
+- Python 3.11–3.14 CI, the 10,505-Event parity benchmark, Turn/long-session benchmarks, ruff, format check, strict mypy, wheel/sdist builds, Twine, and clean wheel installation with stdio Worker CLI checks all passed.
+- Event Schema remains 1.1 (v1.0 fixtures upcast read-only without byte changes); all 101 original root exports are preserved (108 total with 7 additive DX exports).
 
 ## 1.1.0rc1 - 2026-11-13
 

@@ -1,5 +1,5 @@
 schema = "nextloop.harness/v1"
-min_nextloop = "1.1.0rc1"
+min_nextloop = "1.2.0"
 
 [provider]
 protocol = "openai"

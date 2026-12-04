@@ -1,6 +1,6 @@
 # Loop interface and ownership
 
-Status: **v1.1 implemented for 1.1.0rc1**. Public contracts live in `src/nextloop/contracts.py`.
+Status: **v1.2 implemented for 1.2.0**. Public contracts live in `src/nextloop/contracts.py`.
 
 ## Integration and versions
 
@@ -16,7 +16,7 @@ AgentLoop.cancel(session_id, cause="user_stop") -> bool
 AgentLoop.recover(session_id, store, delivery, *, force=False) -> RecoveryOutcome
 AgentLoop.pending_inputs(session_id, store) -> tuple[PendingInput, ...]
 AgentLoop.resume(context, *, decisions=None, reject_all=False, new_input=None) -> TurnOutcome
-AgentLoop.retry_operation(context, operation_id) -> TurnOutcome
+AgentLoop.retry_operation(context, operation_id, *, continue_turn=False) -> TurnOutcome
 AgentLoop.resource_locks(session_id, store) -> frozenset[str]
 AgentLoop.release_resource(session_id, store, resource, *, actor, evidence) -> bool
 ```
@@ -68,7 +68,7 @@ Initial input and steer IDs must be non-empty. After success, the same initial I
 - On HTTP 400/422 parameter rejection, built-in Providers pass the server's error body through in a non-retryable `ProviderError`, so the Turn fails immediately without consuming retry attempts.
 - Never store connection configuration in Trajectory, execute Tools, or hide a retry loop.
 
-**Migration note (unreleased):** `LoopConfig` adds optional `parameters` and `compaction_parameters` mappings, and `CandidateRequest` adds an optional `parameters` mapping. Both default to empty; existing constructors, `ModelProvider.complete` signatures, Event Schema 1.1, and the 101 frozen root exports are unchanged.
+**Migration note (1.2.0):** `LoopConfig` adds optional `parameters` and `compaction_parameters` mappings, and `CandidateRequest` adds an optional `parameters` mapping; all default to empty. `TurnOutcome` adds read-only `content`, `reason`, and `approval_id` fields, and `retry_operation` adds opt-in `continue_turn=False`. Existing constructors, `ModelProvider.complete` signatures, Event Schema 1.1, and all 101 original root exports are preserved; 7 additive DX exports (`tool`, `EventStoreWrapper`, `ToolRuntimeWrapper`, `FilteredToolRuntime`, `provider_from_callable`, `make_working_context_message`, `make_clear_working_context_message`) are registered in `tests/test_import_contract.py`.
 
 ### 3. ToolRuntime
 

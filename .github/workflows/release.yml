@@ -18,15 +18,19 @@ jobs:
       - run: uv python install 3.11
       - run: uv venv --python 3.11 .venv
       - run: uv pip install --python .venv/bin/python -e '.[dev]'
-      - run: .venv/bin/ruff check src tests examples
-      - run: .venv/bin/ruff format --check src tests examples
+      - run: .venv/bin/ruff check src tests examples formal
+      - run: .venv/bin/ruff format --check src tests examples formal
       - run: .venv/bin/mypy --strict src/nextloop
       - run: .venv/bin/pytest -q -m "not flaky"
+      - run: .venv/bin/python formal/model_check.py
       - run: .venv/bin/python tests/projection_benchmark.py
+      - run: .venv/bin/python tests/turn_projection_benchmark.py
+      - run: .venv/bin/python tests/long_session_benchmark.py
       - run: .venv/bin/python -m build
       - run: .venv/bin/twine check dist/*
       - run: uv venv --python 3.11 .release-venv
       - run: uv pip install --python .release-venv/bin/python dist/*.whl
+      - run: echo "$PWD/.release-venv/bin" >> "$GITHUB_PATH"
       - run: .release-venv/bin/python examples/basic.py
       - run: .release-venv/bin/python examples/skills_demo.py
       - run: PYTHONPATH=examples .release-venv/bin/nextloop check examples/harness.toml --json
