@@ -2,15 +2,45 @@
 
 ## Unreleased
 
-### Changed
-
-- Removed implicit model parameter defaults from built-in Providers: `AnthropicProvider` no longer injects a fallback `max_tokens` (previously 4096), matching `OpenAIProvider`. Both Providers now default to empty parameters so the Loop stays clean and callers opt in explicitly. Note: Anthropic's API requires `max_tokens`, so Anthropic callers must set it explicitly via `default_parameters` or `parameters`. Documented provider default behavior and per-workload recommendations.
-
 ### Added
 
+- **Executable formal verification**: `formal/INVARIANTS.md` catalogs 21 core runtime invariants, and `formal/model_check.py` runs an exhaustive zero-dependency BFS over the bounded Event-log state machine (56,985 reachable states / 60,059 transitions), directly exercising production `nextloop.events` folds and killing 10 injected historical-bug mutations with minimal counterexample traces.
+- **Property & differential testing**: `tests/properties/` turns all 12 historical bug classes into generative, crash-interleaving, Store-parity, and boundary properties (plus an optional `hypothesis` extra: `pip install -e ".[property]"`), with 5 real-module mutation checks in `test_property_mutations.py`.
+- **Zero-boilerplate Tool DX**: `@tool` / `ToolRegistry.tool()` / `ToolRegistry.from_callables()` infer JSON Schema from Python type hints (`Annotated` descriptions, `Literal` enums, optional defaults, duck-typed Pydantic `model_json_schema`), inject `ToolContext`, and offload sync handlers to worker threads. `ToolCall.create(name, **kwargs)` serializes arguments safely even when an argument is named `name`.
+- **Composable policy wrappers**: `EventStoreWrapper` (Liskov-safe forwarding that never bypasses subclass hooks), `ToolRuntimeWrapper`, and `FilteredToolRuntime` (dynamic catalog filtering with explicit rejection reasons). `CompositeToolRuntime` now refreshes non-stdio catalogs dynamically instead of freezing injected policies.
+- **Worker SDK & functional providers**: `nextloop.worker.serve_stdio(registry)` serves a `ToolRegistry` over `nextloop.stdio/v1` with per-call cancellation; `provider_from_callable(fn)` adapts a sync/async function into a `ModelProvider`.
+- **Ergonomic Harness & Turn results**: `Harness.create(...)` and `async with Harness(...)` for dependency-managed construction without TOML; `Harness.retry_operation` accepts `parameters=` and `continue_turn=True`; `TurnOutcome` exposes `content`, `reason`, and `approval_id` (including on idempotent replay).
+- **Public WorkingContext helpers & CLI polish**: `make_working_context_message` / `make_clear_working_context_message` exported from `nextloop` and `nextloop.events`; `nextloop tools list/call` uses the full assembled runtime (including `skill_view` and `read_tool_result`); `nextloop smoke` prints the final answer content and accepts `--session-id`.
 - Added per-call LLM parameter configuration (`temperature`, `top_p`, `top_k`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`, penalties, and vendor-specific passthrough keys) via `[loop.parameters]`, `LoopConfig.parameters`, `CandidateRequest.parameters`, and `parameters=` on `Harness.run()` / `Harness.resume()`, layered over `[provider.default_parameters]`. Setting a key to `None` in Python removes it for that call.
 - Added `[loop.compaction_parameters]` / `LoopConfig.compaction_parameters` to override model parameters for Compaction calls independently of inference.
+
+### Changed
+
+- **Performance (measured on macOS arm64, Python 3.11)**:
+  - Turn-local incremental `ProjectionState` replaces per-Step whole-surface re-projection with O(1)-per-Event folding and pre-encoded canonical byte segments (byte-for-byte parity verified).
+  - SQLite Tool Steps coalesce write transactions from 6 to 3 while preserving all durability barriers; `busy_timeout` is set once per connection; same-batch commits share one timestamp.
+  - Stores maintain an O(1) `SessionSummary` inside append transactions; `attach_session_writer` performs dedup/Approval/conflict checks, epoch fencing, and initial Turn commit in one database round trip.
+  - Memory Store freezes payloads on write for zero-copy reads; `query_history` reads bounded Turn ranges via `session_events_turn_idx` (6,300-Event latest-Turn query: **36.1ms → 0.26ms Memory**, **22.8ms → 0.27ms SQLite**).
+  - OpenAI, Anthropic, and `PreviewChannel` accumulate stream fragments in O(L) lists; UTF-8 paging (`result_page`, `read_tool_result`, preview truncation) slices raw bytes without decode/re-encode round trips; `ToolSpec` caches compiled JSON Schema validators; stdio runtimes index specs by name.
+  - 100/400-Step Turns: Memory **48.5ms → ~26ms** / **541.3ms → ~106ms**; SQLite **215.3ms → ~111–131ms** / **1,938.7ms → ~561ms**. 10,505-Event incremental Trace projection: **48.5ms → 18.2ms**.
+- **Runtime semantics & providers**:
+  - Heartbeat/lease loss returns `TurnOutcome(status=CANCELLED, error="writer_lease_lost")` without writing terminal facts under a dead lease.
+  - `AgentLoop.retry_operation(..., continue_turn=True)` resumes `TurnDriver` after successful reconciliation so the model finishes the task.
+  - Parallel Tool batches use a semaphore-bounded rolling pool instead of chunked `gather`, preserving model-order results, full initial-window dispatch, and barrier truncation.
+  - `LoopConfig.compaction_prompt` defaults to `DEFAULT_COMPACTION_PROMPT` so Compaction works out of the box (explicit `""` still disables it).
+  - `LoopConfig` validates structural invariants (`max_parallel_tools > 0`, nonnegative budgets, `full_max_bytes >= tool_result_bytes`) at construction.
+  - `OpenAIProvider` sends `stream_options={"include_usage": True}` by default; both Providers emit `{"channel": "reasoning"}` preview deltas and honor HTTP `Retry-After`; `AnthropicProvider` maps cache read/creation tokens to `cached_input_tokens` and accepts `anthropic_version=`.
+  - `Harness.run`/`resume`/`retry_operation` load stdio/MCP catalogs once on first use so models see worker schemas without re-running full `check()` per turn; direct `StdioDriver`/`McpStdioRuntime` calls still start lazily on first `execute()`.
+
+- **Codebase reduction**: consolidated cross-test fixtures into `tests/helpers.py`, merged fragmented test files by domain (preserving all test cases and assertions), deduplicated Provider/Store/stdio boilerplate, and replaced 3,084 lines of checked-in raw eval JSON with a summarized Markdown report (raw dumps now go to `.local/eval/`).
+- Removed implicit model parameter defaults from built-in Providers: `AnthropicProvider` no longer injects a fallback `max_tokens` (previously 4096), matching `OpenAIProvider`. Both Providers now default to empty parameters so the Loop stays clean and callers opt in explicitly. Note: Anthropic's API requires `max_tokens`, so Anthropic callers must set it explicitly via `default_parameters` or `parameters`. Documented provider default behavior and per-workload recommendations.
 - Parameter values pass through verbatim using native Provider names (no local range validation, JSON error-body guessing, or field renaming); only runtime-owned structural keys (`model`, `messages`, `stream`, `tools`, `system`) are rejected locally. Provider HTTP 400/422 error bodies pass through directly in a non-retryable `ProviderError` and fail the Turn without retrying.
+
+### Fixed
+
+- **CE-1 (high)**: multi-Tool approval resume crashing after partial dispatch no longer deadlocks the Session (`run()` and `resume()` both rejected). Recovery closes dispatched calls as `UncertainHanging` and undispatched granted siblings as `Skipped`.
+- **CE-2 (high)**: shared resource locks are holder-tracked per `operation_id`; reconciling one holder no longer releases a resource still held by another uncertain operation.
+- **CE-3..CE-9**: `max_parallel_tools <= 0` fails at config construction instead of silently dropping Tool Results; SQLite tail duplicate `event_id` raises `InvariantViolation` matching Memory; `SessionExecution.append_locked` never rewinds `seq` on idempotent replay; `TraceProjector.seed()` ignores events at or below its watermark; post-Compaction capacity checks include in-flight inbox steers; Approval expiry is re-evaluated inside atomic checked-attach.
 
 ## 1.1.0rc1 - 2026-11-13
 

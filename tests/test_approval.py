@@ -3,8 +3,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import FakeDelivery, FakeProvider, config
-from test_loop import call, context
+from helpers import FakeDelivery, FakeProvider, call, config, context
 
 from nextloop import (
     AgentLoop,
@@ -152,7 +151,7 @@ async def test_crash_after_approval_request_does_not_skip_intent():
     invoked = []
     tools = approval_tools(invoked)
     store = FaultInjectingEventStore(
-        InMemoryEventStore(), fail_at=4, after_commit=True
+        InMemoryEventStore(), fail_at=3, after_commit=True
     )
     loop = AgentLoop()
     provider = FakeProvider(

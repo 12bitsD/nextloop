@@ -4,8 +4,7 @@ import asyncio
 from dataclasses import replace
 
 import pytest
-from helpers import FakeDelivery, FakeProvider, config
-from test_loop import call, context, registry
+from helpers import FakeDelivery, FakeProvider, call, config, context, registry
 
 from nextloop import (
     AgentLoop,
@@ -80,7 +79,7 @@ class CrashBeforeStepStore(InMemoryEventStore):
 
     async def append(self, session_id, writer_epoch, expected_seq, events):
         self.calls += 1
-        if self.calls == 2:
+        if self.calls == 1:
             raise RuntimeError("crash before first USER_MESSAGE")
         return await super().append(
             session_id, writer_epoch, expected_seq, events

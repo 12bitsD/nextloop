@@ -102,8 +102,10 @@ class TraceProjector:
     def seed(self, events: Sequence[Event]) -> None:
         for event in events:
             state = self._sessions.setdefault(event.session_id, _SessionState())
+            if event.seq <= state.last_seq:
+                continue
             self._fold(state, event)
-            state.last_seq = max(state.last_seq, event.seq)
+            state.last_seq = event.seq
 
     # bits:explain(BCS003): event projection; split risks parity; keep hot path
     def _fold(

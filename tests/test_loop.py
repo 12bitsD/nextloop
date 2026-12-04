@@ -1,9 +1,15 @@
 from __future__ import annotations
 
-import json
-
 import pytest
-from helpers import FakeDelivery, FakeProvider, config
+from helpers import (
+    WRITE,
+    FakeDelivery,
+    FakeProvider,
+    call,
+    config,
+    context,
+    registry,
+)
 
 from nextloop import (
     AgentLoop,
@@ -18,53 +24,8 @@ from nextloop import (
     ToolExecutionMode,
     ToolRegistry,
     ToolSpec,
-    TurnContext,
     TurnStatus,
 )
-
-READ = ToolSpec(
-    "read",
-    "Read one path",
-    {
-        "type": "object",
-        "properties": {"path": {"type": "string"}},
-        "required": ["path"],
-        "additionalProperties": False,
-    },
-    mode=ToolExecutionMode.PARALLEL,
-)
-WRITE = ToolSpec(
-    "write", "Write one path", {"type": "object"}, resources=("workspace",)
-)
-
-
-def call(name="read", call_id="c1", path="a.txt"):
-    return ToolCall(call_id, name, json.dumps({"path": path}))
-
-
-def registry(read_handler=None, write_handler=None):
-    tools = ToolRegistry()
-    tools.register(
-        READ, read_handler or (lambda arguments, context: "contents")
-    )
-    tools.register(
-        WRITE,
-        write_handler or (lambda arguments, context: Completed("written")),
-    )
-    return tools
-
-
-def context(store, provider, tools, delivery, **kwargs):
-    return TurnContext(
-        session_id=kwargs.pop("session_id", "s"),
-        initial_input=kwargs.pop("initial_input", "do the task"),
-        config=kwargs.pop("config", config()),
-        store=store,
-        provider=provider,
-        tools=tools,
-        delivery=delivery,
-        **kwargs,
-    )
 
 
 @pytest.mark.asyncio

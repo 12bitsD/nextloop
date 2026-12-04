@@ -47,10 +47,14 @@ class CompositeToolRuntime:
         )
         self._owners: dict[str, ToolRuntime] = {}
         self._specs: dict[str, ToolSpec] = {}
+        self._stdio_specs: list[tuple[ToolSpec, ToolRuntime]] = []
+        self._validated_ids: set[int] = set()
         self._started = False
         self._start_lock = asyncio.Lock()
         for runtime, origin in zip(self._runtimes, self._origins, strict=True):
-            self._add_catalog(runtime, origin)
+            for spec in runtime.catalog():
+                self._check_spec(spec, origin, self._specs)
+        self._refresh_dynamic()
 
     @classmethod
     def from_configs(
@@ -111,12 +115,31 @@ class CompositeToolRuntime:
             self._add_catalog(driver, origin)
 
     def catalog(self) -> Sequence[ToolSpec]:
+        self._refresh_dynamic()
         return tuple(self._specs.values())
 
     def validate(
         self, calls: Sequence[ToolCall]
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
-        return validate_calls(calls, self._specs)
+        self._refresh_dynamic()
+        validated, issues = validate_calls(calls, self._specs)
+        if not issues:
+            return validated, issues
+        by_id = {call.call_id: call for call in calls if call.call_id}
+        rewritten: list[ValidationIssue] = []
+        for issue in issues:
+            replaced = issue
+            call = by_id.get(issue.call_id)
+            if issue.message == "Unknown Tool name" and call is not None:
+                for runtime in self._runtimes:
+                    policy = getattr(runtime, "policy_issue", None)
+                    if callable(policy):
+                        custom = policy(call)
+                        if custom is not None:
+                            replaced = custom
+                            break
+            rewritten.append(replaced)
+        return (), tuple(rewritten)
 
     async def execute(
         self,
@@ -129,6 +152,7 @@ class CompositeToolRuntime:
         cancel: asyncio.Event,
     ) -> ToolOutcome:
         await self.start()
+        self._refresh_dynamic()
         runtime = self._owners[call.name]
         return await runtime.execute(
             call,
@@ -151,27 +175,50 @@ class CompositeToolRuntime:
     def _add_catalog(
         self, runtime: ToolRuntime, origin: str = "Tool runtime"
     ) -> None:
-        if any(owner is runtime for owner in self._owners.values()):
+        if any(owner is runtime for _, owner in self._stdio_specs):
             return
         for spec in runtime.catalog():
-            # bits:allow(BCS007): Python has no brace blocks
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", spec.name) is None:
-                raise HarnessError(
-                    f"{origin}: Tool '{spec.name}' has invalid name; expected 1-64 characters "
-                    "matching [A-Za-z][A-Za-z0-9_-]*"
-                )
+            self._check_spec(spec, origin, self._specs)
+            self._stdio_specs.append((spec, runtime))
+        self._refresh_dynamic()
+
+    def _check_spec(
+        self, spec: ToolSpec, origin: str, existing: Mapping[str, ToolSpec]
+    ) -> None:
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", spec.name) is None:
+            raise HarnessError(
+                f"{origin}: Tool '{spec.name}' has invalid name; expected 1-64 characters "
+                "matching [A-Za-z][A-Za-z0-9_-]*"
+            )
+        if id(spec) not in self._validated_ids:
             try:
                 jsonschema.Draft202012Validator.check_schema(spec.parameters)
             except jsonschema.SchemaError as exc:
                 raise HarnessError(
                     f"{origin}: Tool '{spec.name}' has invalid JSON Schema: {exc.message}"
                 ) from exc
-            if spec.name in self._specs:
-                raise HarnessError(
-                    f"{origin}: Duplicate Tool name: {spec.name}"
-                )
-            self._specs[spec.name] = spec
-            self._owners[spec.name] = runtime
+            self._validated_ids.add(id(spec))
+        if spec.name in existing:
+            raise HarnessError(f"{origin}: Duplicate Tool name: {spec.name}")
+
+    def _refresh_dynamic(self) -> None:
+        specs: dict[str, ToolSpec] = {}
+        owners: dict[str, ToolRuntime] = {}
+        for runtime, origin in zip(self._runtimes, self._origins, strict=True):
+            for spec in runtime.catalog():
+                if spec.name in specs:
+                    raise HarnessError(
+                        f"{origin}: Duplicate Tool name: {spec.name}"
+                    )
+                if id(spec) not in self._validated_ids:
+                    self._check_spec(spec, origin, specs)
+                specs[spec.name] = spec
+                owners[spec.name] = runtime
+        for spec, owner in self._stdio_specs:
+            specs[spec.name] = spec
+            owners[spec.name] = owner
+        self._specs = specs
+        self._owners = owners
 
 
 def load_python_tools(target: str) -> ToolRegistry:

@@ -6,8 +6,7 @@ import subprocess
 import sys
 
 import pytest
-from helpers import FakeDelivery, FakeProvider
-from test_loop import call, context, registry
+from helpers import FakeDelivery, FakeProvider, call, context, registry
 
 from nextloop import (
     AgentLoop,
@@ -186,7 +185,7 @@ import asyncio
 import os
 from helpers import FakeDelivery, FakeProvider
 from nextloop import AgentLoop, ModelResponse, FinishReason
-from test_loop import call, context, registry
+from helpers import call, context, registry
 from nextloop.adapters.sqlite import SQLiteEventStore
 
 async def main():

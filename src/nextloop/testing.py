@@ -5,13 +5,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from .adapters.capabilities import (
-    HistoryCheck,
-    attach_writer_with_check,
-    read_event,
-    read_last_seq,
-    uses_last_seq_fallback,
-)
+from .adapters.base import EventStoreWrapper
+from .adapters.capabilities import HistoryCheck
 from .adapters.memory import InMemoryEventStore
 from .contracts import (
     DeliveryOwner,
@@ -80,7 +75,7 @@ class _FaultInjector:
             raise self._exception
 
 
-class FaultInjectingEventStore(_FaultInjector):
+class FaultInjectingEventStore(_FaultInjector, EventStoreWrapper):
     def __init__(
         self,
         store: EventStore,
@@ -95,21 +90,7 @@ class FaultInjectingEventStore(_FaultInjector):
             after_effect=after_commit,
             exception=exception or InjectedCrash("Injected EventStore crash"),
         )
-        self._store = store
-
-    async def session_ids(self) -> Sequence[str]:
-        return await self._store.session_ids()
-
-    async def delete_session(self, session_id: str) -> None:
-        await self._store.delete_session(session_id)
-
-    async def attach_writer(
-        self,
-        session_id: str,
-        *,
-        force: bool = False,  # bits:allow(BCS004): established API
-    ) -> tuple[int, int, int]:
-        return await self._store.attach_writer(session_id, force=force)
+        super().__init__(store)
 
     async def attach_writer_checked(
         self,
@@ -122,33 +103,12 @@ class FaultInjectingEventStore(_FaultInjector):
     ) -> tuple[int, int, int, Sequence[Event]]:
         if initial_events:
             self._before_effect()
-        result = await attach_writer_with_check(
-            self._store,
-            session_id,
-            check,
-            force=force,
-            initial_events=initial_events,
+        result = await super().attach_writer_checked(
+            session_id, check, force=force, initial_events=initial_events
         )
         if initial_events:
             self._after_effect()
         return result
-
-    @property
-    def lease_seconds(self) -> float | None:
-        return getattr(self._store, "lease_seconds", None)
-
-    @property
-    def last_seq_fallback(self) -> bool:
-        return uses_last_seq_fallback(self._store)
-
-    async def check_writer(self, session_id: str, writer_epoch: int) -> None:
-        await self._store.check_writer(session_id, writer_epoch)
-
-    async def renew_writer(self, session_id: str, writer_epoch: int) -> None:
-        await self._store.renew_writer(session_id, writer_epoch)
-
-    async def has_writer(self, session_id: str) -> bool:
-        return await self._store.has_writer(session_id)
 
     async def append(
         self,
@@ -158,23 +118,11 @@ class FaultInjectingEventStore(_FaultInjector):
         events: Sequence[NewEvent],
     ) -> Sequence[Event]:
         self._before_effect()
-        committed = await self._store.append(
+        committed = await super().append(
             session_id, writer_epoch, expected_seq, events
         )
         self._after_effect()
         return committed
-
-    async def load_surface(self, session_id: str) -> Sequence[Event]:
-        return await self._store.load_surface(session_id)
-
-    async def load_recovery(self, session_id: str) -> Sequence[Event]:
-        return await self._store.load_recovery(session_id)
-
-    async def get_event(self, session_id: str, event_id: str) -> Event | None:
-        return await read_event(self._store, session_id, event_id)
-
-    async def last_seq(self, session_id: str) -> int:
-        return await read_last_seq(self._store, session_id)
 
 
 class FaultInjectingToolRuntime(_FaultInjector):

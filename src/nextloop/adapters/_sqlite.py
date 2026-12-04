@@ -15,26 +15,19 @@ R = TypeVar("R")
 def offload(function: Callable[P, R]) -> Callable[P, Coroutine[Any, Any, R]]:
     @wraps(function)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
-        return await asyncio.to_thread(
-            _call_with_busy_timeout, function, args, kwargs
-        )
+        return await asyncio.to_thread(_call_serialized, function, args, kwargs)
 
     return wrapped
 
 
-def _call_with_busy_timeout(
+def _call_serialized(
     function: Callable[P, R], args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> R:
-    lock = getattr(args[0], "_lock", None)
-    connection = getattr(args[0], "_connection", None)
-    if lock is None or connection is None:
+    lock = getattr(args[0], "_lock", None) if args else None
+    if lock is None:
         return function(*args, **kwargs)
     with lock:
-        connection.execute("PRAGMA busy_timeout=5000")
-        try:
-            return function(*args, **kwargs)
-        finally:
-            connection.execute("PRAGMA busy_timeout=0")
+        return function(*args, **kwargs)
 
 
 @contextmanager

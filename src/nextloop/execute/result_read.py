@@ -18,7 +18,7 @@ from ..contracts import (
     ToolRuntime,
     ToolSpec,
 )
-from ..events.outcome import result_page
+from ..events.outcome import result_page_bytes
 from .composite import CompositeToolRuntime
 from .tools import ToolContext, ToolRegistry
 
@@ -89,14 +89,12 @@ def _read_handler(
             if not isinstance(content, str):
                 return _error("not_found", event_id)
             data = content.encode("utf-8")
-            if offset > len(data):
+            if offset > len(data) or (
+                offset < len(data) and (data[offset] & 0xC0) == 0x80
+            ):
                 return _error("invalid_offset", event_id)
-            try:
-                data[:offset].decode("utf-8")
-            except UnicodeDecodeError:
-                return _error("invalid_offset", event_id)
-            page = result_page(
-                content, offset, max(1, limit - TOOL_RESULT_METADATA_BYTES)
+            page = result_page_bytes(
+                data, offset, max(1, limit - TOOL_RESULT_METADATA_BYTES)
             )
             header = (
                 f"[Tool result page: event_id={event_id} offset={offset} "

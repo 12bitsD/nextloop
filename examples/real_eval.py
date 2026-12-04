@@ -563,7 +563,7 @@ async def main():
         "provider_calls": usage_records,
         "cases": cases,
     }
-    destination = Path("docs/research/real-eval-2026-11-13/results.json")
+    destination = Path(".local/eval/results.json")
     destination.parent.mkdir(parents=True, exist_ok=True)
     await asyncio.to_thread(
         destination.write_text,

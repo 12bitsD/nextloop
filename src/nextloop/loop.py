@@ -42,22 +42,43 @@ class AgentLoop:
         self._active: dict[str, SessionExecution] = {}
         self._stores: dict[str, EventStore] = {}
 
-    def _frame(self, context: TurnContext) -> ExecutionFrame:
+    def _frame(
+        self, context: TurnContext, *, require_history: bool = False
+    ) -> ExecutionFrame:
         actor = self._actors.setdefault(context.session_id, SessionActor())
-        return ExecutionFrame(context, actor, self._active, self._stores)
+        return ExecutionFrame(
+            context,
+            actor,
+            self._active,
+            self._stores,
+            require_history=require_history,
+        )
 
     async def run(self, context: TurnContext) -> TurnOutcome:
         async with self._frame(context) as frame:
-            history = frame.history
-            replayed = completed_input_outcome(
-                history,
-                context.session_id,
-                context.input_id,
-                context.initial_input,
-            )
+            attached = await frame.attach_and_begin()
+            if attached is not None:
+                if attached.replayed is not None:
+                    return attached.replayed
+                if attached.approval_pending:
+                    raise InvariantViolation("Approval pending; use resume")
+                return await TurnDriver(frame).run()
+            if frame.snapshot is not None:
+                replayed = frame.snapshot.completed_outcome(
+                    context.input_id, context.initial_input
+                )
+                approval = frame.snapshot.approval
+            else:
+                replayed = completed_input_outcome(
+                    frame.history,
+                    context.session_id,
+                    context.input_id,
+                    context.initial_input,
+                )
+                approval = pending_approval(frame.history)
             if replayed is not None:
                 return replayed
-            if pending_approval(history) is not None:
+            if approval is not None:
                 raise InvariantViolation("Approval pending; use resume")
             await frame.activate()
             await frame.begin()
@@ -254,13 +275,17 @@ class AgentLoop:
             is None
         ):
             raise InvariantViolation("No pending approval")
-        async with self._frame(run_context) as frame:
+        async with self._frame(run_context, require_history=True) as frame:
             return await run_approval_resume(
                 frame, decisions=decisions, reject_all=reject_all
             )
 
     async def retry_operation(
-        self, context: TurnContext, operation_id: str
+        self,
+        context: TurnContext,
+        operation_id: str,
+        *,
+        continue_turn: bool = False,
     ) -> TurnOutcome:
         if not context.input_id.strip():
             raise ValueError("input_id must be non-empty")
@@ -277,8 +302,10 @@ class AgentLoop:
             )
         if has_successful_reconciliation(history, operation_id):
             raise InvariantViolation("Operation is already reconciled")
-        async with self._frame(context) as frame:
-            return await run_reconciliation(frame, operation_id)
+        async with self._frame(context, require_history=True) as frame:
+            return await run_reconciliation(
+                frame, operation_id, continue_turn=continue_turn
+            )
 
     async def recover(
         self,

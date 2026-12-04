@@ -23,11 +23,9 @@ from .stdio_transport import (
     MAX_FRAME_BYTES,
     StdioProtocolError,
     StdioTransport,
-    read_frame,
 )
 
 MAX_INLINE_CONTENT_BYTES = 1024 * 1024
-_read_frame = read_frame
 __all__ = [
     "MAX_FRAME_BYTES",
     "MAX_INLINE_CONTENT_BYTES",
@@ -81,20 +79,6 @@ class StdioDriver(StdioTransport):
                 await wait_for_cleanup(asyncio.create_task(self._terminate()))
                 raise
 
-    async def execute(
-        self,
-        call: ToolCall,
-        arguments: Mapping[str, Any],
-        *,
-        session_id: str,
-        turn: int,
-        step: int,
-        cancel: asyncio.Event,
-    ) -> ToolOutcome:
-        return await self._execute_with_cancel(
-            call, arguments, session_id, turn, step, cancel
-        )
-
     def _call_params(
         self,
         remote_name: str,
@@ -127,11 +111,6 @@ class StdioDriver(StdioTransport):
         if not isinstance(result, dict):
             raise StdioProtocolError("tools/call result must be an object")
         return self._outcome(result)
-
-    async def close(self) -> None:
-        cancelled = await wait_for_cleanup(asyncio.create_task(self._close()))
-        if cancelled:
-            raise asyncio.CancelledError()
 
     async def _close(self) -> None:
         async with self._start_lock:

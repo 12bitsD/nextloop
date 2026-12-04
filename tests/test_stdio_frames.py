@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from nextloop import StdioDriver, StdioProtocolError, ToolConfig
-from nextloop.execute.stdio import _read_frame
+from nextloop.execute.stdio_transport import read_frame as _read_frame
 
 
 @pytest.mark.parametrize(

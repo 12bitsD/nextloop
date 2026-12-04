@@ -40,24 +40,27 @@ Owner leases are optional. The same owner can take over after a restart. A diffe
 
 ## Performance boundaries
 
-- Conversation Projection loads the current Surface once per Turn and folds new facts for each Model request. Rejected batches, approval anchors, Pending Inputs, and WorkingContext are collected before messages are built.
-- Appending to the Surface does not repeatedly copy the Event tuple. Compaction snapshots the committed Surface before waiting for a summary, so new steering cannot change its source range.
-- Pending Input requires an ordered log scan once per Turn; it is not an O(1) lookup.
-- Canonical bytes are cached for each immutable `CandidateRequest`. The Memory Store indexes Event IDs without copying the full ID set on every append.
-- Trace replay is linear in the number of Events and their payload size. Incremental and whole-history Trace Projection use the same fold.
-- An experimental message cache was not retained because its 100-Step improvement did not reach the required 50% on both Store backends.
+- **Incremental `ProjectionState`**: each Turn seeds once from `load_surface()` and folds newly committed Events in O(1) per Event (handling Pending-Input injection anchors, approval-result anchors, retroactive rejected-batch stripping, and Compaction epoch resets). Canonical request bytes are assembled from pre-encoded per-Message segments and match whole-history `project_events` byte for byte.
+- **Coalesced durability barriers**: a normal Tool Step performs **3** SQLite write transactions instead of 6 — pre-model (`STEP_START` + consumed `USER_MESSAGE`s), pre-dispatch (`ASSISTANT_ATTEMPT`s + `ASSISTANT_MESSAGE` + first `TOOL_CALL`, fenced before execution), and post-Tool (`TOOL_RESULT` + `STEP_END`). `FINAL_MESSAGE`/`TURN_END` and `INPUT_ACCEPTED` keep their strict durability barriers.
+- **O(1) `SessionSummary` + single-round-trip startup**: both built-in Stores incrementally maintain accepted/pending Inputs, pending Approval, holder-tracked resource locks, and completed Input outcomes inside the append transaction. `attach_session_writer` checks dedup/Approval/conflicts, advances the writer epoch, and commits initial Turn Events in one database round trip without scanning full history (open Turns and cross-Turn `resume`/`retry_operation` still load full history).
+- **Zero-copy immutable Memory payloads & bounded history queries**: Memory Events freeze payloads on write so reads skip `deepcopy` while rejecting mutation. `query_history` uses `load_turn_range` (backed by SQLite's `session_events_turn_idx`) whenever no cross-Turn origin references require a full scan.
+- **Linear streaming & zero-copy UTF-8 paging**: Providers and `PreviewChannel` accumulate delta fragments in lists (O(L) `join` instead of O(L²) string concatenation); UTF-8 paging slices raw byte buffers by codepoint boundaries without decode/re-encode round trips.
+- **Rolling parallel scheduling**: `BatchExecutor` schedules parallel groups through a semaphore-bounded rolling pool instead of chunked `gather`, preserving model-order outcomes and barrier truncation.
 
-Run the 10,505-event parity benchmark:
+Run the parity and latency benchmarks:
 
 ```bash
 .venv/bin/python tests/projection_benchmark.py
+.venv/bin/python tests/turn_projection_benchmark.py
+.venv/bin/python tests/long_session_benchmark.py
+.venv/bin/python formal/model_check.py
 ```
 
-It checks that Memory and SQLite produce the same Conversation and Model/Tool Trace data, and that incremental and whole-history Traces match. Canary content verifies that summaries, assistant output, Tool arguments and results, and final content survive Projection. `tests/turn_projection_benchmark.py` measures complete 100/400-Step Turns on both Stores. These timings describe the test environment, not a latency guarantee for other machines.
+`projection_benchmark.py` checks 10,505-Event Memory/SQLite/incremental parity; `turn_projection_benchmark.py` measures 100/400-Step Turns on both Stores; `long_session_benchmark.py` measures single-Turn startup and latest-Turn Trace queries on a 6,300-Event Session; `formal/model_check.py` exhaustively checks the bounded Event state machine and kills historical-bug mutations. `tests/test_performance_gates.py` enforces latency and transaction-count gates in pytest. Timings describe the test environment, not a latency guarantee for other machines.
 
 ## Import contract
 
-The root `nextloop` package keeps its convenience re-exports. `tests/test_import_contract.py` snapshots all 101 names and rejects accidental changes or duplicates.
+The root `nextloop` package keeps its original 101 frozen convenience re-exports as a strict subset, plus explicitly registered additive DX exports (`tool`, `EventStoreWrapper`, `ToolRuntimeWrapper`, `FilteredToolRuntime`, `provider_from_callable`, `make_working_context_message`, `make_clear_working_context_message`). `tests/test_import_contract.py` rejects accidental removals, unregistered additions, or duplicates.
 
 Stable integration paths:
 

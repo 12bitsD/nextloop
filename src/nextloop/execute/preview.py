@@ -30,7 +30,7 @@ class PreviewChannel:
         self._response: ModelResponse | None = None
         self._content: list[str] = []
         self._refusal: list[str] = []
-        self._tools: dict[int, dict[str, str]] = {}
+        self._tools: dict[int, dict[str, Any]] = {}
         self._disabled = False
         self.dropped_count = 0
 
@@ -62,12 +62,15 @@ class PreviewChannel:
         elif channel == "tool_call":
             index = int(delta.get("index", 0))
             current = self._tools.setdefault(
-                index, {"call_id": f"call_{index}", "name": "", "arguments": ""}
+                index,
+                {"call_id": f"call_{index}", "name_parts": [], "arg_parts": []},
             )
             if delta.get("call_id"):
                 current["call_id"] = str(delta["call_id"])
-            current["name"] += str(delta.get("name_delta", ""))
-            current["arguments"] += str(delta.get("arguments_delta", ""))
+            if delta.get("name_delta"):
+                current["name_parts"].append(str(delta["name_delta"]))
+            if delta.get("arguments_delta"):
+                current["arg_parts"].append(str(delta["arguments_delta"]))
         self._put(request, attempt, PreviewKind.DELTA, dict(delta))
 
     def snapshot(
@@ -209,7 +212,11 @@ class PreviewChannel:
             content="".join(self._content),
             refusal="".join(self._refusal) or None,
             tool_calls=tuple(
-                ToolCall(call["call_id"], call["name"], call["arguments"])
+                ToolCall(
+                    call["call_id"],
+                    "".join(call["name_parts"]),
+                    "".join(call["arg_parts"]),
+                )
                 for _, call in sorted(self._tools.items())
             ),
         )

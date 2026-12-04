@@ -167,20 +167,6 @@ class McpStdioRuntime(StdioTransport):
         self._remote_names = remote_names
         return tuple(specs)
 
-    async def execute(
-        self,
-        call: ToolCall,
-        arguments: Mapping[str, Any],
-        *,
-        session_id: str,
-        turn: int,
-        step: int,
-        cancel: asyncio.Event,
-    ) -> ToolOutcome:
-        return await self._execute_with_cancel(
-            call, arguments, session_id, turn, step, cancel
-        )
-
     def _unknown_tool(self, call: ToolCall) -> ToolOutcome:
         return Completed(f"Unknown MCP Tool: {call.name}", is_error=True)
 
@@ -228,11 +214,6 @@ class McpStdioRuntime(StdioTransport):
             },
             send_timeout=0.05,
         )
-
-    async def close(self) -> None:
-        cancelled = await wait_for_cleanup(asyncio.create_task(self._close()))
-        if cancelled:
-            raise asyncio.CancelledError()
 
     async def _close(self) -> None:
         async with self._start_lock:

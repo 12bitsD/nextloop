@@ -4,7 +4,11 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from .adapters.capabilities import HistoryCheck
+from .adapters.capabilities import (
+    HistoryCheck,
+    attach_session_writer,
+    supports_session_attach,
+)
 from .contracts import (
     EVENT_SCHEMA_VERSION,
     Cancelled,
@@ -36,6 +40,7 @@ from .events.codec import is_surface_event, is_uncertain_result, with_origin
 from .events.input import user_input_events
 from .events.outcome import BatchAction, reconciliation_event, settle_outcomes
 from .events.project import (
+    ProjectionState,
     compaction_events,
     latest_working_context,
     make_compaction_request,
@@ -45,6 +50,7 @@ from .events.project import (
 )
 from .events.repair import active_resource_locks
 from .events.response import ResponseAction, decide_response, reject_batch
+from .events.summary import SessionAttach, SessionSummary
 from .execute.batch import BatchExecutor
 from .execute.cancellation import await_with_cancel
 from .execute.cleanup import wait_for_cleanup
@@ -80,6 +86,7 @@ class SessionExecution:
     deadline_task: asyncio.Task[None] | None = None
     heartbeat_task: asyncio.Task[None] | None = None
     surface: list[Event] = field(default_factory=list)
+    projection: ProjectionState | None = None
     recovered_inputs: list[tuple[str, str]] = field(default_factory=list)
     accepted_inputs: dict[str, str] = field(default_factory=dict)
     preview: PreviewChannel | None = None
@@ -185,10 +192,10 @@ class SessionExecution:
             events,
         )
         previous_seq = self.seq
-        self.seq = committed[-1].seq
-        if self.seq <= previous_seq:
+        if committed[-1].seq <= previous_seq:
             return
-        for event in committed:
+        fresh = [event for event in committed if event.seq > previous_seq]
+        for event in fresh:
             if event.event_type == EventType.INPUT_ACCEPTED:
                 self.accepted_inputs[str(event.payload["input_id"])] = str(
                     event.payload.get("content", "")
@@ -197,6 +204,9 @@ class SessionExecution:
                 self.surface = [event]
             elif is_surface_event(event.event_type, event.surface_op):
                 self.surface.append(event)
+        if self.projection is not None:
+            self.projection.feed(fresh)
+        self.seq = committed[-1].seq
 
     async def has_steer(self) -> bool:
         async with self.actor.commit_lock:
@@ -237,12 +247,17 @@ class ExecutionFrame:
         actor: SessionActor,
         active: dict[str, SessionExecution],
         stores: dict[str, EventStore],
+        *,
+        require_history: bool = False,
     ) -> None:
         self.context = context
         self.actor = actor
         self._active = active
         self._stores = stores
+        self._require_history = require_history
         self.history: Sequence[Event] = ()
+        self.snapshot: SessionSummary | None = None
+        self._surface: tuple[Event, ...] | None = None
         self.execution: SessionExecution | None = None
         self.writer_epoch = 0
         self.last_seq = 0
@@ -256,11 +271,53 @@ class ExecutionFrame:
         self._stores[session_id] = self.context.store
         await self.actor.run_lock.acquire()
         try:
-            self.history = await self.context.store.load_recovery(session_id)
+            if not self._can_fast_attach():
+                await self._load_fallback_state()
             return self
         except BaseException:
             self.actor.run_lock.release()
             raise
+
+    async def _load_fallback_state(self) -> None:
+        session_id = self.context.session_id
+        load_state = (
+            None
+            if self._require_history
+            else getattr(self.context.store, "load_session_state", None)
+        )
+        state = await load_state(session_id) if callable(load_state) else None
+        if state is not None:
+            self.snapshot, self._surface = state
+        else:
+            self.history = await self.context.store.load_recovery(session_id)
+
+    def _can_fast_attach(self) -> bool:
+        return not self._require_history and supports_session_attach(
+            self.context.store
+        )
+
+    async def attach_and_begin(self) -> SessionAttach | None:
+        if not self._can_fast_attach():
+            return None
+        attached = await attach_session_writer(
+            self.context.store,
+            self.context.session_id,
+            input_id=self.context.input_id,
+            content=self.context.initial_input,
+        )
+        if attached is None:
+            await self._load_fallback_state()
+            return None
+        if attached.replayed is not None or attached.approval_pending:
+            return attached
+        self.writer_epoch = attached.epoch
+        self.last_seq = attached.last_seq
+        self.last_turn = attached.last_turn
+        self._begun = True
+        self.snapshot = attached.summary
+        self._surface = attached.surface
+        await self._activate_execution()
+        return attached
 
     async def activate(
         self, check: HistoryCheck | None = None
@@ -280,44 +337,68 @@ class ExecutionFrame:
                 initial_events=self._initial_events(),
             )
             self._begun = True
+            self.snapshot = None
+            self._surface = None
         else:
             (
                 self.writer_epoch,
                 self.last_seq,
                 self.last_turn,
             ) = await self.context.store.attach_writer(self.context.session_id)
+        return await self._activate_execution()
+
+    async def _activate_execution(self) -> SessionExecution:
         context = self.context
+        snapshot = self.snapshot
         execution = SessionExecution(
             context=context,
             actor=self.actor,
             writer_epoch=self.writer_epoch,
             seq=self.last_seq,
             turn=self.last_turn if self._begun else self.last_turn + 1,
-            resource_locks=set(active_resource_locks(self.history)),
+            resource_locks=(
+                set(snapshot.resource_locks())
+                if snapshot is not None
+                else set(active_resource_locks(self.history))
+            ),
         )
         self.execution = execution
-        execution.surface = list(
-            await context.store.load_surface(context.session_id)
+        surface_events = (
+            self._surface
+            if self._surface is not None
+            else await context.store.load_surface(context.session_id)
         )
-        execution.accepted_inputs = {
-            str(event.payload["input_id"]): str(
-                event.payload.get("content", "")
-            )
-            for event in self.history
-            if event.event_type == EventType.INPUT_ACCEPTED
-            and event.payload.get("input_id")
-        }
+        execution.surface = list(surface_events)
+        execution.projection = ProjectionState(
+            session_id=context.session_id,
+            config=context.config,
+            tools=context.tools.catalog(),
+            turn=execution.turn,
+        )
+        execution.projection.seed(surface_events)
+        if snapshot is not None:
+            execution.accepted_inputs = dict(snapshot.accepted_inputs)
+            pending = snapshot.pending_inputs()
+        else:
+            execution.accepted_inputs = {
+                str(event.payload["input_id"]): str(
+                    event.payload.get("content", "")
+                )
+                for event in self.history
+                if event.event_type == EventType.INPUT_ACCEPTED
+                and event.payload.get("input_id")
+            }
+            from .events.pending import pending_inputs
+
+            pending = pending_inputs(self.history)
         if (
             context.input_id in execution.accepted_inputs
             and execution.accepted_inputs[context.input_id]
             != context.initial_input
         ):
             raise InvariantViolation("input_id reused with different content")
-        from .events.pending import pending_inputs
-
         execution.recovered_inputs.extend(
-            (item.input_id, item.content)
-            for item in pending_inputs(self.history)
+            (item.input_id, item.content) for item in pending
         )
         if context.preview is not None:
             execution.preview = PreviewChannel(context.preview)
@@ -386,34 +467,44 @@ class ExecutionFrame:
             )
             await execution.append_locked(events)
 
-    async def end_step(self, status: str) -> None:
+    async def end_step(
+        self, status: str, *, facts: Sequence[NewEvent] = ()
+    ) -> None:
         execution = self._require_execution()
         if not execution.open_step:
+            if facts:
+                await execution.append(facts)
             return
         await execution.append(
             [
+                *facts,
                 NewEvent(
                     EventType.STEP_END,
                     turn=execution.turn,
                     step=execution.step,
                     payload={"status": status},
-                )
+                ),
             ]
         )
         execution.open_step = False
 
-    async def end_step_locked(self, status: str) -> None:
+    async def end_step_locked(
+        self, status: str, *, facts: Sequence[NewEvent] = ()
+    ) -> None:
         execution = self._require_execution()
         if not execution.open_step:
+            if facts:
+                await execution.append_locked(facts)
             return
         await execution.append_locked(
             [
+                *facts,
                 NewEvent(
                     EventType.STEP_END,
                     turn=execution.turn,
                     step=execution.step,
                     payload={"status": status},
-                )
+                ),
             ]
         )
         execution.open_step = False
@@ -511,11 +602,29 @@ class TurnFinalizer:
         self.execution.open_step = False
         self.execution.final_committed = True
 
-    async def finish_success(self, content: str) -> TurnOutcome | None:
+    def _lease_lost_outcome(self) -> TurnOutcome | None:
+        execution = self.execution
+        if execution.cancel_cause != "writer_lease_lost":
+            return None
+        return TurnOutcome(
+            status=TurnStatus.CANCELLED,
+            session_id=execution.session_id,
+            turn=execution.turn,
+            step=execution.step,
+            error="writer_lease_lost",
+            reason="writer_lease_lost",
+        )
+
+    async def finish_success(
+        self, content: str, *, facts: Sequence[NewEvent] = ()
+    ) -> TurnOutcome | None:
         execution = self.execution
         async with execution.actor.commit_lock:
+            lease_lost = self._lease_lost_outcome()
+            if lease_lost is not None:
+                return lease_lost
             if execution.actor.inbox:
-                await self.frame.end_step_locked("steer")
+                await self.frame.end_step_locked("steer", facts=facts)
                 return None
             if execution.cancel.is_set():
                 raise _CancelFinalization()
@@ -528,6 +637,7 @@ class TurnFinalizer:
                 content=content,
             )
             events = [
+                *facts,
                 NewEvent(
                     event_type=EventType.FINAL_MESSAGE,
                     turn=execution.turn,
@@ -536,7 +646,7 @@ class TurnFinalizer:
                         "final_message_id": final_message_id,
                         "content": content,
                     },
-                )
+                ),
             ]
             expiry = await self._working_context_expiry()
             if expiry is not None:
@@ -589,6 +699,7 @@ class TurnFinalizer:
                 turn=execution.turn,
                 step=execution.step,
                 final_message_id=final_message_id,
+                content=content,
             )
         await execution.append(
             [
@@ -623,6 +734,9 @@ class TurnFinalizer:
         final_status = status
         final_error = error
         async with execution.actor.commit_lock:
+            lease_lost = self._lease_lost_outcome()
+            if lease_lost is not None:
+                return lease_lost
             if execution.cancel_cause == "turn_deadline_exceeded":
                 final_status = TurnStatus.FAILED
                 final_error = "turn_deadline_exceeded"
@@ -664,6 +778,7 @@ class TurnFinalizer:
             turn=execution.turn,
             step=execution.step,
             error=final_error,
+            reason=execution.terminal_reason,
         )
 
     async def approval_pending(self, approval_id: str) -> TurnOutcome:
@@ -697,15 +812,18 @@ class TurnFinalizer:
             turn=execution.turn,
             step=execution.step,
             error=f"Approval pending: {approval_id}",
+            approval_id=approval_id,
         )
 
-    async def budget_failure(self, reason: str) -> TurnOutcome:
+    async def budget_failure(
+        self, reason: str, *, facts: Sequence[NewEvent] = ()
+    ) -> TurnOutcome:
         self.execution.terminal_reason = (
             reason
             if reason in ("budget_usage_unavailable", "budget_usage_invalid")
             else "budget_exceeded"
         )
-        return await self.finalize(TurnStatus.FAILED, reason)
+        return await self.finalize(TurnStatus.FAILED, reason, facts=facts)
 
 
 class TurnDriver:
@@ -742,14 +860,22 @@ class TurnDriver:
                 if reason is not None:
                     return await self.finalizer.budget_failure(reason)
                 await self.frame.begin_step()
-                projection = project_events(
-                    execution.surface,
-                    session_id=execution.session_id,
-                    turn=execution.turn,
-                    step=execution.step,
-                    config=execution.context.config,
-                    tools=execution.context.tools.catalog(),
-                )
+                catalog = execution.context.tools.catalog()
+                if execution.projection is not None:
+                    projection = execution.projection.project(
+                        turn=execution.turn,
+                        step=execution.step,
+                        tools=catalog,
+                    )
+                else:
+                    projection = project_events(
+                        execution.surface,
+                        session_id=execution.session_id,
+                        turn=execution.turn,
+                        step=execution.step,
+                        config=execution.context.config,
+                        tools=catalog,
+                    )
                 if projection.compaction_reason is not None:
                     surface = tuple(execution.surface)
                     compaction = await self.model.call(
@@ -759,17 +885,20 @@ class TurnDriver:
                         execution.cancel,
                         purpose="compaction",
                     )
-                    await execution.append(compaction.events)
                     if compaction.budget_reason is not None:
                         return await self.finalizer.budget_failure(
-                            compaction.budget_reason
+                            compaction.budget_reason, facts=compaction.events
                         )
                     if compaction.rebuild_for_steer:
-                        await self.frame.end_step("steer")
+                        await self.frame.end_step(
+                            "steer", facts=compaction.events
+                        )
                         continue
                     if compaction.cancelled or execution.cancel.is_set():
                         return await self.finalizer.finalize(
-                            TurnStatus.CANCELLED, "Cancelled during compaction"
+                            TurnStatus.CANCELLED,
+                            "Cancelled during compaction",
+                            facts=compaction.events,
                         )
                     summary = (
                         compaction.response.content
@@ -788,24 +917,40 @@ class TurnDriver:
                             or "Compaction returned an empty or non-shrinking summary"
                         )
                         return await self.finalizer.finalize(
-                            TurnStatus.FAILED, error
+                            TurnStatus.FAILED, error, facts=compaction.events
                         )
                     await execution.append(
-                        compaction_events(
-                            summary,
-                            surface,
+                        [
+                            *compaction.events,
+                            *compaction_events(
+                                summary,
+                                surface,
+                                turn=execution.turn,
+                                step=execution.step,
+                            ),
+                        ]
+                    )
+                    inbox_messages = tuple(
+                        Message(role="user", content=content)
+                        for _, content in execution.actor.inbox
+                    )
+                    if execution.projection is not None:
+                        projection = execution.projection.project(
                             turn=execution.turn,
                             step=execution.step,
+                            extra_messages=inbox_messages,
+                            tools=catalog,
                         )
-                    )
-                    projection = project_events(
-                        execution.surface,
-                        session_id=execution.session_id,
-                        turn=execution.turn,
-                        step=execution.step,
-                        config=execution.context.config,
-                        tools=execution.context.tools.catalog(),
-                    )
+                    else:
+                        projection = project_events(
+                            execution.surface,
+                            session_id=execution.session_id,
+                            turn=execution.turn,
+                            step=execution.step,
+                            config=execution.context.config,
+                            tools=catalog,
+                            extra_messages=inbox_messages,
+                        )
                     if projection.compaction_reason is not None:
                         return await self.finalizer.finalize(
                             TurnStatus.FAILED,
@@ -815,22 +960,22 @@ class TurnDriver:
                 result = await self.model.call(
                     projection.request, execution.cancel
                 )
-                await execution.append(result.events)
                 if result.budget_reason is not None:
                     return await self.finalizer.budget_failure(
-                        result.budget_reason
+                        result.budget_reason, facts=result.events
                     )
                 if result.rebuild_for_steer:
-                    await self.frame.end_step("steer")
+                    await self.frame.end_step("steer", facts=result.events)
                     continue
                 if result.cancelled or execution.cancel.is_set():
                     return await self.finalizer.finalize(
-                        TurnStatus.CANCELLED, "Cancelled"
+                        TurnStatus.CANCELLED, "Cancelled", facts=result.events
                     )
                 if result.error or result.response is None:
                     return await self.finalizer.finalize(
                         TurnStatus.FAILED,
                         str(result.error or "Provider returned no response"),
+                        facts=result.events,
                     )
                 attempt = result.events[-1].attempt if result.events else 1
                 decision = decide_response(
@@ -841,8 +986,6 @@ class TurnDriver:
                     corrections=execution.corrections,
                     max_corrections=config.max_protocol_corrections,
                 )
-                if decision.action != ResponseAction.RUN_TOOLS:
-                    await execution.append(decision.events)
                 if execution.preview is not None:
                     execution.preview.resolved(
                         projection.request,
@@ -852,20 +995,25 @@ class TurnDriver:
                             item.event_id for item in decision.events
                         ),
                     )
+                facts = [*result.events, *decision.events]
                 if decision.action == ResponseAction.NEXT_STEP:
                     execution.corrections += 1
-                    await self.frame.end_step("protocol_correction")
+                    await self.frame.end_step(
+                        "protocol_correction", facts=facts
+                    )
                     continue
                 if decision.action == ResponseAction.CANCELLED:
                     return await self.finalizer.finalize(
-                        TurnStatus.CANCELLED, "Provider cancelled"
+                        TurnStatus.CANCELLED, "Provider cancelled", facts=facts
                     )
                 if decision.action == ResponseAction.FAILED:
                     return await self.finalizer.finalize(
                         TurnStatus.FAILED,
                         decision.error or "Provider terminal failure",
+                        facts=facts,
                     )
                 if decision.action == ResponseAction.FINAL_CANDIDATE:
+                    await execution.append(facts)
                     outcome = await self.finalizer.finish_success(
                         decision.final_content
                     )
@@ -884,7 +1032,7 @@ class TurnDriver:
                     check_writer=lambda: execution.context.store.check_writer(
                         execution.session_id, execution.writer_epoch
                     ),
-                    intent_events=decision.events,
+                    intent_events=facts,
                 )
                 if batch.approval is not None:
                     return await self.finalizer.approval_pending(
@@ -895,7 +1043,6 @@ class TurnDriver:
                         batch.budget_reason
                     )
                 if batch.issues:
-                    await execution.append(decision.events)
                     rejection = reject_batch(
                         [issue.to_dict() for issue in batch.issues],
                         turn=execution.turn,
@@ -903,14 +1050,17 @@ class TurnDriver:
                         corrections=execution.corrections,
                         max_corrections=config.max_protocol_corrections,
                     )
-                    await execution.append(rejection.events)
+                    rejected_facts = [*facts, *rejection.events]
                     if rejection.action == ResponseAction.NEXT_STEP:
                         execution.corrections += 1
-                        await self.frame.end_step("tool_batch_rejected")
+                        await self.frame.end_step(
+                            "tool_batch_rejected", facts=rejected_facts
+                        )
                         continue
                     return await self.finalizer.finalize(
                         TurnStatus.FAILED,
                         rejection.error or "Tool batch rejected",
+                        facts=rejected_facts,
                     )
                 settled = settle_outcomes(
                     batch.outcomes,
@@ -922,7 +1072,6 @@ class TurnDriver:
                     result_bytes=config.tool_result_bytes,
                     full_max_bytes=config.tool_result_full_max_bytes,
                 )
-                await execution.append(settled.events)
                 execution.resource_locks.update(settled.acquired_resources)
                 execution.resource_locks.difference_update(
                     settled.released_resources
@@ -931,27 +1080,34 @@ class TurnDriver:
                     return await self.finalizer.finalize(
                         TurnStatus.FAILED,
                         settled.error or "Tool result failed",
+                        facts=settled.events,
                     )
                 if settled.action == BatchAction.BLOCKED:
                     return await self.finalizer.finalize(
                         TurnStatus.BLOCKED,
                         settled.error or "Blocked by unresolved resources",
+                        facts=settled.events,
                     )
                 if (
                     settled.action == BatchAction.CANCELLED
                     or execution.cancel.is_set()
                 ):
                     return await self.finalizer.finalize(
-                        TurnStatus.CANCELLED, "Cancelled during Tool batch"
+                        TurnStatus.CANCELLED,
+                        "Cancelled during Tool batch",
+                        facts=settled.events,
                     )
                 if settled.action == BatchAction.FINALIZE:
+                    await execution.append(settled.events)
                     outcome = await self.finalizer.finish_success(
                         settled.final_content
                     )
                     if outcome is not None:
                         return outcome
                     continue
-                await self.frame.end_step("tool_batch_completed")
+                await self.frame.end_step(
+                    "tool_batch_completed", facts=settled.events
+                )
         except _CancelFinalization:
             return await self.finalizer.finalize(
                 TurnStatus.CANCELLED, "Cancelled before final commitment"
@@ -988,37 +1144,10 @@ async def run_approval_resume(
         resolved = dict(decisions)
     if any(type(value) is not bool for value in resolved.values()):
         raise InvariantViolation("Approval decisions must be boolean")
-    if any(
-        event.event_type == EventType.TOOL_CALL
-        and event.payload.get("operation_id") in expected
-        for event in history
-    ):
-        raise InvariantViolation(
-            "Approval dispatch already started; recover first"
-        )
-    decision_cause = "approval_expired" if approval_expired(request) else None
-    if decision_cause is not None:
-        resolved = {operation_id: False for operation_id in expected}
-    if all(resolved.values()):
-        specs = {spec.name: spec for spec in context.tools.catalog()}
-        for item in request.items:
-            spec = specs.get(item.name)
-            approval = spec.approval if spec is not None else None
-            policy_matches = (
-                approval is not None and approval.version == item.policy_version
-                if item.policy_version
-                else approval is None
-            )
-            if (
-                spec is None
-                or item.schema_version != EVENT_SCHEMA_VERSION
-                or not policy_matches
-            ):
-                raise InvariantViolation(
-                    "Approval policy or Event schema changed; reload decisions"
-                )
+    decision_cause: str | None = None
 
     def validate_current(events: Sequence[Event]) -> None:
+        nonlocal decision_cause
         current = pending_approval(events)
         if current is None:
             raise InvariantViolation("No pending approval")
@@ -1049,10 +1178,34 @@ async def run_approval_resume(
             raise InvariantViolation(
                 "Approval dispatch already started; recover first"
             )
+        if all(resolved.values()):
+            specs = {spec.name: spec for spec in context.tools.catalog()}
+            for item in current.items:
+                spec = specs.get(item.name)
+                approval = spec.approval if spec is not None else None
+                policy_matches = (
+                    approval is not None
+                    and approval.version == item.policy_version
+                    if item.policy_version
+                    else approval is None
+                )
+                if (
+                    spec is None
+                    or item.schema_version != EVENT_SCHEMA_VERSION
+                    or not policy_matches
+                ):
+                    raise InvariantViolation(
+                        "Approval policy or Event schema changed; "
+                        "reload decisions"
+                    )
+        if approval_expired(current):
+            decision_cause = "approval_expired"
 
     execution = await frame.activate(validate_current)
+    if decision_cause is not None:
+        resolved = {operation_id: False for operation_id in expected}
     await frame.begin()
-    approved = all(resolved.values())
+    approved = decision_cause is None and all(resolved.values())
     execution.step = 1
     execution.open_step = True
     await execution.append(
@@ -1209,7 +1362,10 @@ def has_successful_reconciliation(
 
 # bits:explain(BCS003): turn state machine; split risks order; preserve I/O
 async def run_reconciliation(
-    frame: ExecutionFrame, operation_id: str
+    frame: ExecutionFrame,
+    operation_id: str,
+    *,
+    continue_turn: bool = False,
 ) -> TurnOutcome:
     context = frame.context
     history = frame.history
@@ -1367,4 +1523,23 @@ async def run_reconciliation(
     else:
         status = TurnStatus.FAILED
         error = "Reconciliation remains uncertain"
+    if continue_turn and status == TurnStatus.SUCCEEDED:
+        inputs = [*execution.recovered_inputs, *execution.actor.inbox]
+        execution.recovered_inputs.clear()
+        execution.actor.inbox.clear()
+        execution.resource_locks.difference_update(released)
+        await execution.append(
+            [
+                reconciliation,
+                *user_input_events(inputs, turn=execution.turn, step=1),
+                NewEvent(
+                    EventType.STEP_END,
+                    turn=execution.turn,
+                    step=1,
+                    payload={"status": "reconciled"},
+                ),
+            ]
+        )
+        execution.open_step = False
+        return await TurnDriver(frame).run()
     return await finalizer.finalize(status, error, facts=[reconciliation])

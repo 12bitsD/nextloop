@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import pytest
-from helpers import FakeDelivery, FakeProvider
-from test_loop import call, context, registry
+from helpers import FakeDelivery, FakeProvider, call, context, registry
 
 from nextloop import (
     AgentLoop,

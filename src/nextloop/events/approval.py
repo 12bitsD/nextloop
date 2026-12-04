@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 
@@ -12,6 +11,7 @@ from ..contracts import (
     EventType,
     NewEvent,
     ValidatedCall,
+    canonical_json_str,
     new_id,
 )
 
@@ -44,12 +44,7 @@ def make_approval_request(
                 operation_id=str(item.call.operation_id),
                 call_id=item.call.call_id,
                 name=item.call.name,
-                canonical_arguments=json.dumps(
-                    item.arguments,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
+                canonical_arguments=canonical_json_str(item.arguments),
                 policy_version=item.spec.approval.version
                 if item.spec.approval
                 else "",

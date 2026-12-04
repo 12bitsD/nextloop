@@ -184,7 +184,12 @@ class ModelCaller:
                     return ModelCallResult(
                         events=tuple(events), rebuild_for_steer=True
                     )
-                delay = self.config.retry_backoff_seconds * (2 ** (attempt - 1))
+                delay = (
+                    exc.retry_after_seconds
+                    if exc.retry_after_seconds is not None
+                    else self.config.retry_backoff_seconds
+                    * (2 ** (attempt - 1))
+                )
                 if delay and await _sleep_or_cancel(delay, cancel):
                     return ModelCallResult(events=tuple(events), cancelled=True)
                 continue

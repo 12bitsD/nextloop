@@ -69,6 +69,16 @@ def completed_input_outcome(
             ):
                 status = TurnStatus.DELIVERY_UNKNOWN
                 error = deliveries[-1].payload.get("error")
+        final_content = next(
+            (
+                str(event.payload.get("content", ""))
+                for event in events
+                if event.turn == accepted_turn
+                and event.event_type == EventType.FINAL_MESSAGE
+                and event.payload.get("final_message_id") == final_message_id
+            ),
+            None,
+        )
         return TurnOutcome(
             status=status,
             session_id=session_id,
@@ -76,5 +86,6 @@ def completed_input_outcome(
             step=end.step,
             final_message_id=final_message_id,
             error=error,
+            content=final_content,
         )
     return None

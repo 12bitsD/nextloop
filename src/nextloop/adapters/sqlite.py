@@ -16,9 +16,11 @@ from ..contracts import (
     SessionDeletedError,
     SurfaceOp,
     WriterLeaseError,
+    canonical_json_str,
     utc_now,
 )
 from ..events.codec import SURFACE_LOG_INCLUDED_SQL, verify_idempotent_append
+from ..events.summary import SessionAttach, SessionSummary
 from ..events.upcast import upcast_event, validate_event_schema
 from ._sqlite import (
     execute_with_busy_retry,
@@ -102,7 +104,6 @@ class SQLiteEventStore:
                 "CREATE INDEX IF NOT EXISTS session_events_turn_idx "
                 "ON session_events(session_id, turn, step, seq)"
             )
-            self._connection.execute("PRAGMA busy_timeout=0")
 
     @staticmethod
     def _enable_wal(connection: sqlite3.Connection) -> None:
@@ -187,6 +188,11 @@ class SQLiteEventStore:
                     "DELETE FROM session_writers WHERE session_id = ?",
                     (session_id,),
                 )
+                if self._has_meta_table_locked():
+                    self._connection.execute(
+                        "DELETE FROM session_meta WHERE session_id = ?",
+                        (session_id,),
+                    )
                 self._connection.execute(
                     "UPDATE session_tombstones SET state = 'deleted' WHERE session_id = ?",
                     (session_id,),
@@ -205,6 +211,51 @@ class SQLiteEventStore:
                 session_id, force=force
             )
             return epoch, last_seq, last_turn
+
+    @offload
+    def attach_session_writer(
+        self, session_id: str, *, input_id: str, content: str
+    ) -> SessionAttach | None:
+        with self._lock, write_transaction(self._connection):
+            self._ensure_active_locked(session_id)
+            summary = self._load_summary_locked(session_id)
+            if summary.open_turns:
+                return None
+            replayed = summary.completed_outcome(input_id, content)
+            if replayed is not None:
+                return SessionAttach(replayed=replayed, approval_pending=False)
+            if summary.approval is not None:
+                return SessionAttach(replayed=None, approval_pending=True)
+            turn = summary.last_turn + 1
+            drafts = (
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    turn=turn,
+                    step=0,
+                    payload={"input_id": input_id, "content": content},
+                ),
+                NewEvent(EventType.TURN_START, turn=turn, step=0),
+            )
+            init_seq = summary.last_seq + 1
+            epoch, last_seq, last_turn, _ = self._attach_writer_locked(
+                session_id, force=False, initial_events=drafts
+            )
+            occurred_at = utc_now()
+            return SessionAttach(
+                replayed=None,
+                approval_pending=False,
+                epoch=epoch,
+                last_seq=last_seq,
+                last_turn=last_turn,
+                summary=summary,
+                surface=self._load_surface_locked(session_id),
+                initial_committed=tuple(
+                    self._event_from_draft(
+                        session_id, init_seq + offset, epoch, draft, occurred_at
+                    )
+                    for offset, draft in enumerate(drafts)
+                ),
+            )
 
     @offload
     def attach_writer_checked(
@@ -309,20 +360,77 @@ class SQLiteEventStore:
                     draft.event_id,
                     draft.event_type.value,
                     draft.surface_op.value,
-                    json.dumps(
-                        draft.payload,
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ),
+                    canonical_json_str(draft.payload),
                     utc_now(),
                     EVENT_SCHEMA_VERSION,
                 ),
             )
         if initial_events:
+            summary = self._load_summary_locked(session_id)
+            summary.feed(
+                [
+                    self._event_from_draft(
+                        session_id,
+                        last_seq + offset + 1,
+                        epoch,
+                        draft,
+                        utc_now(),
+                    )
+                    for offset, draft in enumerate(initial_events)
+                ]
+            )
+            self._save_summary_locked(session_id, summary)
             last_seq += len(initial_events)
             last_turn = initial_events[-1].turn
         return epoch, last_seq, last_turn, history
+
+    def _load_summary_locked(self, session_id: str) -> SessionSummary:
+        if self._has_meta_table_locked():
+            row = self._connection.execute(
+                "SELECT summary_json FROM session_meta WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is not None:
+                return SessionSummary.from_dict(
+                    session_id, json.loads(row["summary_json"])
+                )
+        rows = self._connection.execute(
+            "SELECT * FROM session_events WHERE session_id = ? ORDER BY seq",
+            (session_id,),
+        ).fetchall()
+        return SessionSummary.from_events(
+            session_id, [self._event_from_row(r) for r in rows]
+        )
+
+    def _has_meta_table_locked(self) -> bool:
+        return (
+            self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_meta'"
+            ).fetchone()
+            is not None
+        )
+
+    def _save_summary_locked(
+        self, session_id: str, summary: SessionSummary
+    ) -> None:
+        self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_meta (
+                session_id TEXT PRIMARY KEY,
+                summary_json TEXT NOT NULL
+            )
+            """
+        )
+        self._connection.execute(
+            "INSERT INTO session_meta(session_id, summary_json) VALUES (?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET summary_json = excluded.summary_json",
+            (
+                session_id,
+                json.dumps(
+                    summary.to_dict(), ensure_ascii=False, separators=(",", ":")
+                ),
+            ),
+        )
 
     def _check_writer_locked(self, session_id: str, writer_epoch: int) -> None:
         self._ensure_active_locked(session_id)
@@ -440,10 +548,26 @@ class SQLiteEventStore:
                             )
                     committed = verify_idempotent_append(existing, events)
                     return committed
+                batch_ids = [draft.event_id for draft in events]
+                if len(set(batch_ids)) != len(batch_ids):
+                    raise InvariantViolation(
+                        "Event ID reused with different content"
+                    )
+                placeholders = ",".join("?" for _ in batch_ids)
+                clash = self._connection.execute(
+                    "SELECT 1 FROM session_events "
+                    f"WHERE session_id = ? AND event_id IN ({placeholders}) "
+                    "LIMIT 1",
+                    (session_id, *batch_ids),
+                ).fetchone()
+                if clash is not None:
+                    raise InvariantViolation(
+                        "Event ID reused with different content"
+                    )
                 committed = []
                 rows: list[tuple[object, ...]] = []
+                occurred_at = utc_now()
                 for offset, draft in enumerate(events):
-                    occurred_at = utc_now()
                     rows.append(
                         (
                             session_id,
@@ -455,12 +579,7 @@ class SQLiteEventStore:
                             draft.event_id,
                             draft.event_type.value,
                             draft.surface_op.value,
-                            json.dumps(
-                                draft.payload,
-                                ensure_ascii=False,
-                                sort_keys=True,
-                                separators=(",", ":"),
-                            ),
+                            canonical_json_str(draft.payload),
                             occurred_at,
                             EVENT_SCHEMA_VERSION,
                         )
@@ -484,33 +603,66 @@ class SQLiteEventStore:
                     """,
                     rows,
                 )
+                summary = self._load_summary_locked(session_id)
+                summary.feed(committed)
+                self._save_summary_locked(session_id, summary)
                 return committed
 
     def _read_rows_locked(
-        self, statement: str, parameters: Sequence[str]
+        self, statement: str, parameters: Sequence[object]
     ) -> list[sqlite3.Row]:
-        with write_transaction(self._connection, immediate=False):
-            self._ensure_active_locked(session_id=parameters[0])
+        if self._connection.in_transaction:
+            self._ensure_active_locked(session_id=str(parameters[0]))
             return self._connection.execute(statement, parameters).fetchall()
+        with write_transaction(self._connection, immediate=False):
+            self._ensure_active_locked(session_id=str(parameters[0]))
+            return self._connection.execute(statement, parameters).fetchall()
+
+    def _load_surface_locked(self, session_id: str) -> tuple[Event, ...]:
+        rows = self._read_rows_locked(
+            f"""
+            SELECT * FROM session_events
+            WHERE session_id = ?
+              AND seq >= COALESCE((
+                  SELECT MAX(seq) FROM session_events
+                  WHERE session_id = ? AND surface_op = 'epoch'
+              ), 1)
+              AND (
+                  surface_op != 'none'
+                  OR event_type IN ({SURFACE_LOG_INCLUDED_SQL})
+              )
+            ORDER BY seq
+            """,
+            (session_id, session_id),
+        )
+        return tuple(self._event_from_row(row) for row in rows)
 
     @offload
     def load_surface(self, session_id: str) -> Sequence[Event]:
         with self._lock:
+            return self._load_surface_locked(session_id)
+
+    @offload
+    def load_session_state(
+        self, session_id: str
+    ) -> tuple[SessionSummary, tuple[Event, ...]] | None:
+        with self._lock:
+            summary = self._load_summary_locked(session_id)
+            self._ensure_active_locked(session_id)
+            if summary.open_turns:
+                return None
+            return summary, self._load_surface_locked(session_id)
+
+    @offload
+    def load_turn_range(
+        self, session_id: str, from_turn: int, to_turn: int | None
+    ) -> Sequence[Event]:
+        with self._lock:
             rows = self._read_rows_locked(
-                f"""
-                SELECT * FROM session_events
-                WHERE session_id = ?
-                  AND seq >= COALESCE((
-                      SELECT MAX(seq) FROM session_events
-                      WHERE session_id = ? AND surface_op = 'epoch'
-                  ), 1)
-                  AND (
-                      surface_op != 'none'
-                      OR event_type IN ({SURFACE_LOG_INCLUDED_SQL})
-                  )
-                ORDER BY seq
-                """,
-                (session_id, session_id),
+                "SELECT * FROM session_events "
+                "WHERE session_id = ? AND turn >= ? "
+                "AND (? IS NULL OR turn <= ?) ORDER BY seq",
+                (session_id, from_turn, to_turn, to_turn),
             )
             return tuple(self._event_from_row(row) for row in rows)
 

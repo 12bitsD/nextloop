@@ -15,56 +15,13 @@ from ..contracts import (
     ModelUsage,
     ProviderError,
     ToolCall,
-    merge_parameters,
 )
-from ._http import AsyncClientOwner
-from ._parameters import build_wire_parameters, check_reserved_parameters
+from ._http import SSEProvider
+from ._parameters import build_wire_parameters
 from ._sse import data_events, read_error_text
 
 
-class OpenAIProvider:
-    def __init__(
-        self,
-        *,
-        model_id: str,
-        base_url: str,
-        api_key: str,
-        default_parameters: Mapping[str, Any] | None = None,
-        timeout_seconds: float = 60.0,
-        http_client: httpx.AsyncClient | None = None,
-    ) -> None:
-        self.model_id = model_id
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        check_reserved_parameters(
-            {} if default_parameters is None else default_parameters
-        )
-        self.default_parameters = merge_parameters(default_parameters)
-        self.timeout_seconds = timeout_seconds
-        self.http_client = http_client
-        self._clients = AsyncClientOwner(http_client, timeout_seconds)
-
-    async def complete(
-        self,
-        request: CandidateRequest,
-        *,
-        attempt: int,
-        cancel: asyncio.Event,
-    ) -> ModelResponse:
-        return await self._complete(request, attempt=attempt, cancel=cancel)
-
-    async def complete_with_preview(
-        self,
-        request: CandidateRequest,
-        *,
-        attempt: int,
-        cancel: asyncio.Event,
-        emit: Callable[[Mapping[str, Any]], None],
-    ) -> ModelResponse:
-        return await self._complete(
-            request, attempt=attempt, cancel=cancel, emit=emit
-        )
-
+class OpenAIProvider(SSEProvider):
     # bits:explain(BCS003): SSE state; split scatters state; keep protocol
     async def _complete(
         self,
@@ -85,6 +42,8 @@ class OpenAIProvider:
             ],
             "stream": True,
         }
+        if "stream_options" not in body:
+            body["stream_options"] = {"include_usage": True}
         if request.tools:
             body["tools"] = [
                 {
@@ -104,7 +63,8 @@ class OpenAIProvider:
         client = await self._clients.client()
         content_parts: list[str] = []
         refusal_parts: list[str] = []
-        calls: dict[int, dict[str, str]] = {}
+        calls: dict[int, dict[str, Any]] = {}
+        reasoning_parts: dict[str, list[str]] = {}
         finish_reason: FinishReason | None = None
         usage: ModelUsage | None = None
         done = False
@@ -120,9 +80,13 @@ class OpenAIProvider:
                     error_text = await read_error_text(response)
                     raise ProviderError(
                         f"OpenAI HTTP {response.status_code}: {error_text}",
-                        retryable=response.status_code in (408, 409, 429)
-                        or response.status_code >= 500,
+                        retryable=self.is_retryable_status(
+                            response.status_code
+                        ),
                         code=str(response.status_code),
+                        retry_after_seconds=self.parse_retry_after(
+                            response.headers
+                        ),
                     )
                 async for event, data in data_events(response):
                     # bits:allow(BCS007): Python has no brace blocks
@@ -139,6 +103,7 @@ class OpenAIProvider:
                                 or refusal_parts
                                 or calls
                                 or provider_data
+                                or reasoning_parts
                             ),
                         )
                     if data == "[DONE]":
@@ -162,9 +127,16 @@ class OpenAIProvider:
                         if not private_field or value is None:
                             continue
                         if key in ("reasoning_content", "reasoning_summary"):
-                            provider_data[key] = provider_data.get(
-                                key, ""
-                            ) + str(value)
+                            reasoning_parts.setdefault(key, []).append(
+                                str(value)
+                            )
+                            if emit is not None:
+                                emit(
+                                    {
+                                        "channel": "reasoning",
+                                        "delta": str(value),
+                                    }
+                                )
                         else:
                             provider_data[key] = value
                     if delta.get("content"):
@@ -184,8 +156,8 @@ class OpenAIProvider:
                             index,
                             {
                                 "id": f"call_{index}",
-                                "name": "",
-                                "arguments": "",
+                                "name_parts": [],
+                                "arg_parts": [],
                             },
                         )
                         function = fragment.get("function") or {}
@@ -194,10 +166,12 @@ class OpenAIProvider:
                             current["id"] = str(fragment["id"])
                             preview["call_id"] = current["id"]
                         if function.get("name"):
-                            current["name"] += str(function["name"])
+                            current["name_parts"].append(str(function["name"]))
                             preview["name_delta"] = str(function["name"])
                         if function.get("arguments"):
-                            current["arguments"] += str(function["arguments"])
+                            current["arg_parts"].append(
+                                str(function["arguments"])
+                            )
                             preview["arguments_delta"] = str(
                                 function["arguments"]
                             )
@@ -223,21 +197,35 @@ class OpenAIProvider:
                     "OpenAI stream ended before [DONE]",
                     retryable=True,
                     partial_output=bool(
-                        content_parts or refusal_parts or calls or provider_data
+                        content_parts
+                        or refusal_parts
+                        or calls
+                        or provider_data
+                        or reasoning_parts
                     ),
                 )
             if finish_reason is None:
                 raise ProviderError(
                     "OpenAI stream completed without a finish reason",
                     partial_output=bool(
-                        content_parts or refusal_parts or calls or provider_data
+                        content_parts
+                        or refusal_parts
+                        or calls
+                        or provider_data
+                        or reasoning_parts
                     ),
                 )
+            for key, parts in reasoning_parts.items():
+                provider_data[key] = "".join(parts)
             return ModelResponse(
                 content="".join(content_parts),
                 refusal="".join(refusal_parts) or None,
                 tool_calls=tuple(
-                    ToolCall(call["id"], call["name"], call["arguments"])
+                    ToolCall(
+                        call["id"],
+                        "".join(call["name_parts"]),
+                        "".join(call["arg_parts"]),
+                    )
                     for _, call in sorted(calls.items())
                 ),
                 finish_reason=finish_reason,
@@ -248,16 +236,17 @@ class OpenAIProvider:
             raise
         except (TimeoutError, httpx.HTTPError, json.JSONDecodeError) as exc:
             partial = bool(
-                content_parts or refusal_parts or calls or provider_data
+                content_parts
+                or refusal_parts
+                or calls
+                or provider_data
+                or reasoning_parts
             )
             raise ProviderError(
                 f"OpenAI stream failed: {exc}",
                 retryable=True,
                 partial_output=partial,
             ) from exc
-
-    async def close(self) -> None:
-        await self._clients.close()
 
     def _endpoint(self) -> str:
         if self.base_url.endswith("/chat/completions"):

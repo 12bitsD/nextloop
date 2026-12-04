@@ -3,8 +3,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import FakeDelivery, FakeProvider, config
-from test_loop import call, context, registry
+from helpers import FakeDelivery, FakeProvider, call, config, context, registry
 
 from nextloop import (
     AgentLoop,
@@ -78,7 +77,7 @@ def base_store(request, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_at", range(1, 14))
+@pytest.mark.parametrize("fail_at", range(1, 9))
 @pytest.mark.parametrize("after_commit", [False, True])
 async def test_every_append_crash_recovers_without_replay(
     base_store, fail_at, after_commit
@@ -275,7 +274,7 @@ async def test_compaction_commit_crash_preserves_only_durable_facts(
     after_commit,
 ):
     store = FaultInjectingEventStore(
-        InMemoryEventStore(), fail_at=4, after_commit=after_commit
+        InMemoryEventStore(), fail_at=3, after_commit=after_commit
     )
     provider = FakeProvider(
         [ModelResponse(content="short summary"), ModelResponse(content="done")]

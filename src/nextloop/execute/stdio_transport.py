@@ -71,16 +71,43 @@ class StdioTransport:
         self._start_lock = asyncio.Lock()
         self._next_id = 0
         self._broken = False
-        self._specs: tuple[ToolSpec, ...] = ()
         self._remote_names: dict[str, str] = {}
+        self._specs: tuple[ToolSpec, ...] = ()
 
     @property
-    def started(self) -> bool:
-        return self._process is not None
+    def _specs(self) -> tuple[ToolSpec, ...]:
+        return self._spec_map_tuple
+
+    @_specs.setter
+    def _specs(self, specs: Sequence[ToolSpec]) -> None:
+        self._spec_map_tuple = tuple(specs)
+        self._spec_map = {spec.name: spec for spec in self._spec_map_tuple}
 
     @property
     def pid(self) -> int | None:
         return self._process.pid if self._process is not None else None
+
+    async def execute(
+        self,
+        call: ToolCall,
+        arguments: Mapping[str, Any],
+        *,
+        session_id: str,
+        turn: int,
+        step: int,
+        cancel: asyncio.Event,
+    ) -> ToolOutcome:
+        return await self._execute_with_cancel(
+            call, arguments, session_id, turn, step, cancel
+        )
+
+    async def close(self) -> None:
+        cancelled = await wait_for_cleanup(asyncio.create_task(self._close()))
+        if cancelled:
+            raise asyncio.CancelledError()
+
+    async def _close(self) -> None:
+        raise NotImplementedError
 
     async def _spawn(self) -> None:
         if self._closed:
@@ -109,7 +136,7 @@ class StdioTransport:
     def validate(
         self, calls: Sequence[ToolCall]
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
-        return validate_calls(calls, {spec.name: spec for spec in self._specs})
+        return validate_calls(calls, self._spec_map)
 
     def _call_params(
         self,
@@ -156,9 +183,7 @@ class StdioTransport:
                 resource_locks=self.config.resources,
             )
         remote_name = self._remote_names.get(call.name)
-        spec = next(
-            (item for item in self._specs if item.name == call.name), None
-        )
+        spec = self._spec_map.get(call.name)
         if remote_name is None or spec is None:
             return self._unknown_tool(call)
         if (

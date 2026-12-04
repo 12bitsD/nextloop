@@ -15,14 +15,13 @@ from ..contracts import (
     ModelUsage,
     ProviderError,
     ToolCall,
-    merge_parameters,
 )
-from ._http import AsyncClientOwner
-from ._parameters import build_wire_parameters, check_reserved_parameters
+from ._http import SSEProvider
+from ._parameters import build_wire_parameters
 from ._sse import data_events, read_error_text
 
 
-class AnthropicProvider:
+class AnthropicProvider(SSEProvider):
     def __init__(
         self,
         *,
@@ -32,38 +31,17 @@ class AnthropicProvider:
         default_parameters: Mapping[str, Any] | None = None,
         timeout_seconds: float = 60.0,
         http_client: httpx.AsyncClient | None = None,
+        anthropic_version: str = "2023-06-01",
     ) -> None:
-        self.model_id = model_id
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        check_reserved_parameters(
-            {} if default_parameters is None else default_parameters
+        super().__init__(
+            model_id=model_id,
+            base_url=base_url,
+            api_key=api_key,
+            default_parameters=default_parameters,
+            timeout_seconds=timeout_seconds,
+            http_client=http_client,
         )
-        self.default_parameters = merge_parameters(default_parameters)
-        self.timeout_seconds = timeout_seconds
-        self.http_client = http_client
-        self._clients = AsyncClientOwner(http_client, timeout_seconds)
-
-    async def complete(
-        self,
-        request: CandidateRequest,
-        *,
-        attempt: int,
-        cancel: asyncio.Event,
-    ) -> ModelResponse:
-        return await self._complete(request, attempt=attempt, cancel=cancel)
-
-    async def complete_with_preview(
-        self,
-        request: CandidateRequest,
-        *,
-        attempt: int,
-        cancel: asyncio.Event,
-        emit: Callable[[Mapping[str, Any]], None],
-    ) -> ModelResponse:
-        return await self._complete(
-            request, attempt=attempt, cancel=cancel, emit=emit
-        )
+        self.anthropic_version = anthropic_version
 
     # bits:explain(BCS003): SSE state; split scatters state; keep protocol
     async def _complete(
@@ -101,7 +79,7 @@ class AnthropicProvider:
             ]
         headers = {
             "x-api-key": self.api_key,
-            "anthropic-version": "2023-06-01",
+            "anthropic-version": self.anthropic_version,
             "Content-Type": "application/json",
         }
         client = await self._clients.client()
@@ -110,8 +88,11 @@ class AnthropicProvider:
         finish_reason: FinishReason | None = None
         input_tokens = None
         output_tokens = None
+        cached_input_tokens = None
         message_stopped = False
         thinking_blocks: dict[int, dict[str, Any]] = {}
+        thinking_parts: dict[int, list[str]] = {}
+        signature_parts: dict[int, list[str]] = {}
         provider_data: dict[str, Any] = {}
         try:
             async with client.stream(
@@ -121,9 +102,13 @@ class AnthropicProvider:
                     error_text = await read_error_text(response)
                     raise ProviderError(
                         f"Anthropic HTTP {response.status_code}: {error_text}",
-                        retryable=response.status_code in (408, 409, 429)
-                        or response.status_code >= 500,
+                        retryable=self.is_retryable_status(
+                            response.status_code
+                        ),
                         code=str(response.status_code),
+                        retry_after_seconds=self.parse_retry_after(
+                            response.headers
+                        ),
                     )
                 async for event, data in data_events(response):
                     # bits:allow(BCS007): Python has no brace blocks
@@ -137,6 +122,11 @@ class AnthropicProvider:
                         message = payload.get("message", {})
                         usage = message.get("usage", {})
                         input_tokens = usage.get("input_tokens", input_tokens)
+                        cached = (usage.get("cache_read_input_tokens") or 0) + (
+                            usage.get("cache_creation_input_tokens") or 0
+                        )
+                        if cached:
+                            cached_input_tokens = cached
                         for key in (
                             "continuation_token",
                             "continuation_tokens",
@@ -152,14 +142,17 @@ class AnthropicProvider:
                             if emit is not None and text:
                                 emit({"channel": "content", "delta": text})
                         elif block["type"] == "thinking":
+                            thinking_parts[index] = [
+                                str(block.get("thinking", ""))
+                            ]
                             thinking_blocks[index] = {
                                 "type": "thinking",
-                                "thinking": str(block.get("thinking", "")),
+                                "thinking": "",
                             }
                             if "signature" in block:
-                                thinking_blocks[index]["signature"] = str(
-                                    block["signature"]
-                                )
+                                signature_parts[index] = [
+                                    str(block["signature"])
+                                ]
                         elif block["type"] == "redacted_thinking":
                             thinking_blocks[index] = {
                                 "type": "redacted_thinking",
@@ -176,7 +169,7 @@ class AnthropicProvider:
                             tool_blocks[index] = {
                                 "id": block["id"],
                                 "name": block["name"],
-                                "arguments": arguments,
+                                "arg_parts": [arguments],
                             }
                             if emit is not None:
                                 emit(
@@ -192,13 +185,19 @@ class AnthropicProvider:
                         index = int(payload["index"])
                         delta = payload["delta"]
                         if delta["type"] == "thinking_delta":
-                            thinking_blocks[index]["thinking"] = (
-                                thinking_blocks[index].get("thinking", "")
-                                + str(delta["thinking"])
+                            thinking_parts.setdefault(index, []).append(
+                                str(delta["thinking"])
                             )
+                            if emit is not None:
+                                emit(
+                                    {
+                                        "channel": "reasoning",
+                                        "delta": str(delta["thinking"]),
+                                    }
+                                )
                         elif delta["type"] == "signature_delta":
-                            thinking_blocks[index]["signature"] = str(
-                                delta["signature"]
+                            signature_parts.setdefault(index, []).append(
+                                str(delta["signature"])
                             )
                         elif delta["type"] == "text_delta":
                             text_blocks.setdefault(index, []).append(
@@ -212,9 +211,9 @@ class AnthropicProvider:
                                     }
                                 )
                         elif delta["type"] == "input_json_delta":
-                            tool_blocks[index]["arguments"] += delta[
-                                "partial_json"
-                            ]
+                            tool_blocks[index]["arg_parts"].append(
+                                str(delta["partial_json"])
+                            )
                             if emit is not None:
                                 emit(
                                     {
@@ -287,6 +286,12 @@ class AnthropicProvider:
                         or provider_data
                     ),
                 )
+            for index, parts in thinking_parts.items():
+                if index in thinking_blocks:
+                    thinking_blocks[index]["thinking"] = "".join(parts)
+            for index, parts in signature_parts.items():
+                if index in thinking_blocks:
+                    thinking_blocks[index]["signature"] = "".join(parts)
             if any(
                 block["type"] == "thinking" and not block.get("signature")
                 for block in thinking_blocks.values()
@@ -298,12 +303,18 @@ class AnthropicProvider:
             return ModelResponse(
                 content=self._text(text_blocks),
                 tool_calls=tuple(
-                    ToolCall(block["id"], block["name"], block["arguments"])
+                    ToolCall(
+                        block["id"],
+                        block["name"],
+                        "".join(block["arg_parts"]),
+                    )
                     for _, block in sorted(tool_blocks.items())
                 ),
                 finish_reason=finish_reason,
                 usage=ModelUsage(
-                    input_tokens=input_tokens, output_tokens=output_tokens
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cached_input_tokens=cached_input_tokens,
                 ),
                 provider_data={
                     **provider_data,
@@ -330,12 +341,10 @@ class AnthropicProvider:
                     text_blocks
                     or tool_blocks
                     or thinking_blocks
+                    or thinking_parts
                     or provider_data
                 ),
             ) from exc
-
-    async def close(self) -> None:
-        await self._clients.close()
 
     def _endpoint(self) -> str:
         if self.base_url.endswith("/v1/messages"):

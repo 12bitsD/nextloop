@@ -44,3 +44,8 @@ This glossary defines the public execution terms. It does not require a specific
 | SkillRegistry | Directory-backed instruction index. `list()` returns Skill metadata; `load(name)` reads the current body without executing it. |
 | SkillSpec | Public Skill metadata: name, description, path, optional required Tools, and minimum nextloop version. |
 | InjectedCrash | `BaseException` test signal that simulates process termination without exiting the test process. |
+| ProjectionState | Turn-local incremental Conversation Projection with pre-encoded Message segments, byte-for-byte equal to whole-surface `project_events`. |
+| SessionSummary | O(1) Store-maintained fold of accepted/pending Inputs, pending Approval, holder-tracked resource locks, and completed Input outcomes; enables single-round-trip Turn startup via `attach_session_writer`. |
+| `@tool` | Decorator that infers a Tool's JSON Schema from Python type hints, injects `ToolContext`, and offloads sync handlers to worker threads. |
+| FilteredToolRuntime | Policy wrapper (`ToolRuntimeWrapper` subclass) that dynamically filters a child runtime's catalog and rejects blocked calls with an explicit reason. |
+| `serve_stdio` | Worker SDK entry point (`nextloop.worker`) that serves a `ToolRegistry` over the `nextloop.stdio/v1` JSON-RPC protocol with per-call cancellation. |

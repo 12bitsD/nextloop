@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from test_outbox import closed_turn
+from helpers import closed_turn
 
 from nextloop import (
     EventType,

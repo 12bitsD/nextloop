@@ -101,7 +101,19 @@ class BatchExecutor:
             if reason is not None:
                 await commit(intent_events)
                 return BatchResult(budget_reason=reason)
-        await commit(intent_events)
+
+        pending_intent = list(intent_events)
+
+        async def commit_dispatch(event: NewEvent) -> None:
+            nonlocal pending_intent
+            batch, pending_intent = [*pending_intent, event], []
+            await commit(batch)
+
+        async def flush_intent() -> None:
+            nonlocal pending_intent
+            if pending_intent:
+                batch, pending_intent = pending_intent, []
+                await commit(batch)
 
         outcomes: list[tuple[ToolCall, ToolSpec, ToolOutcome]] = []
         timings: dict[str, ToolExecutionTiming] = {}
@@ -109,6 +121,7 @@ class BatchExecutor:
         truncated = False
         while index < len(validated):
             if cancel.is_set() or truncated:
+                await flush_intent()
                 outcomes.extend(
                     self._skip(
                         validated[index:],
@@ -124,7 +137,7 @@ class BatchExecutor:
                     turn,
                     step,
                     cancel,
-                    commit,
+                    commit_dispatch,
                     check_writer,
                 )
                 outcomes.append((current.call, current.spec, outcome))
@@ -147,49 +160,61 @@ class BatchExecutor:
             ):
                 group.append(validated[index])
                 index += 1
-            for start in range(0, len(group), self.max_parallel):
-                chunk = group[start : start + self.max_parallel]
-                if cancel.is_set() or truncated:
-                    outcomes.extend(
-                        self._skip(
-                            chunk,
-                            "Cancelled or truncated before parallel dispatch",
-                        )
-                    )
-                    continue
-                chunk_results = await asyncio.gather(
-                    *(
-                        self._run_one(
-                            item,
-                            session_id,
-                            turn,
-                            step,
-                            cancel,
-                            commit,
-                            check_writer,
-                        )
-                        for item in chunk
+            if cancel.is_set() or truncated:
+                await flush_intent()
+                outcomes.extend(
+                    self._skip(
+                        group,
+                        "Cancelled or truncated before parallel dispatch",
                     )
                 )
-                chunk_outcomes = []
-                for item, (outcome, timing) in zip(
-                    chunk, chunk_results, strict=True
-                ):
-                    outcomes.append((item.call, item.spec, outcome))
-                    timings[item.call.call_id] = timing
-                    chunk_outcomes.append(outcome)
-                if any(
-                    self._requires_batch_stop(outcome)
-                    for outcome in chunk_outcomes
-                ):
-                    truncated = True
-                    outcomes.extend(
-                        self._skip(
-                            group[start + len(chunk) :],
-                            "Truncated after uncertain parallel outcome",
+                continue
+            semaphore = asyncio.Semaphore(self.max_parallel)
+            stop_group = asyncio.Event()
+
+            async def run_rolling(
+                item: ValidatedCall,
+                *,
+                preemptible: bool,
+                semaphore: asyncio.Semaphore = semaphore,
+                stop_group: asyncio.Event = stop_group,
+            ) -> tuple[ToolOutcome, ToolExecutionTiming | None]:
+                async with semaphore:
+                    if preemptible and (cancel.is_set() or stop_group.is_set()):
+                        return (
+                            Skipped(
+                                "Cancelled or truncated before parallel dispatch"
+                            ),
+                            None,
                         )
+                    outcome, timing = await self._run_one(
+                        item,
+                        session_id,
+                        turn,
+                        step,
+                        cancel,
+                        commit_dispatch,
+                        check_writer,
                     )
-                    break
+                    if self._requires_batch_stop(outcome):
+                        stop_group.set()
+                    return outcome, timing
+
+            group_results = await asyncio.gather(
+                *(
+                    run_rolling(item, preemptible=offset >= self.max_parallel)
+                    for offset, item in enumerate(group)
+                )
+            )
+            for item, (group_outcome, group_timing) in zip(
+                group, group_results, strict=True
+            ):
+                outcomes.append((item.call, item.spec, group_outcome))
+                if group_timing is not None:
+                    timings[item.call.call_id] = group_timing
+                if self._requires_batch_stop(group_outcome):
+                    truncated = True
+        await flush_intent()
         return BatchResult(outcomes=tuple(outcomes), timings=timings)
 
     async def _run_one(
@@ -199,24 +224,22 @@ class BatchExecutor:
         turn: int,
         step: int,
         cancel: asyncio.Event,
-        commit: Callable[[Sequence[NewEvent]], Awaitable[None]],
+        commit: Callable[[NewEvent], Awaitable[None]],
         check_writer: Callable[[], Awaitable[None]],
     ) -> tuple[ToolOutcome, ToolExecutionTiming]:
         await commit(
-            [
-                NewEvent(
-                    event_type=EventType.TOOL_CALL,
-                    turn=turn,
-                    step=step,
-                    payload={
-                        "call_id": item.call.call_id,
-                        "operation_id": item.call.operation_id,
-                        "name": item.call.name,
-                        "arguments": item.call.arguments,
-                        "resources": list(item.spec.uncertain_resources),
-                    },
-                )
-            ]
+            NewEvent(
+                event_type=EventType.TOOL_CALL,
+                turn=turn,
+                step=step,
+                payload={
+                    "call_id": item.call.call_id,
+                    "operation_id": item.call.operation_id,
+                    "name": item.call.name,
+                    "arguments": item.call.arguments,
+                    "resources": list(item.spec.uncertain_resources),
+                },
+            )
         )
         await check_writer()
         started_at = utc_now()

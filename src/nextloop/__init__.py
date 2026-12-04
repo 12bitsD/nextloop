@@ -1,4 +1,6 @@
 from .adapters.anthropic import AnthropicProvider
+from .adapters.base import EventStoreWrapper
+from .adapters.functional import provider_from_callable
 from .adapters.memory import InMemoryEventStore
 from .adapters.observing import ObservingEventStore, StdoutExporter
 from .adapters.openai import OpenAIProvider
@@ -84,12 +86,17 @@ from .contracts import (
     new_id,
     utc_now,
 )
+from .events.project import (
+    make_clear_working_context_message,
+    make_working_context_message,
+)
 from .events.trace import TraceProjector, project_traces
+from .execute.base import FilteredToolRuntime, ToolRuntimeWrapper
 from .execute.composite import CompositeToolRuntime
 from .execute.mcp import McpStdioRuntime
 from .execute.result_read import with_result_reads
 from .execute.stdio import StdioDriver, StdioProtocolError
-from .execute.tools import ToolContext, ToolRegistry
+from .execute.tools import ToolContext, ToolRegistry, tool
 from .harness import Harness, MemoryDeliveryOwner, load_harness_spec
 from .loop import AgentLoop
 from .skills import SkillRegistry, skill_view
@@ -113,9 +120,11 @@ __all__ = [
     "DeliveryOwner",
     "Event",
     "EventStore",
+    "EventStoreWrapper",
     "EventType",
     "ExportGap",
     "ExportReport",
+    "FilteredToolRuntime",
     "FinalMessage",
     "FinishReason",
     "Harness",
@@ -175,6 +184,7 @@ __all__ = [
     "ToolRegistry",
     "ToolResultMode",
     "ToolRuntime",
+    "ToolRuntimeWrapper",
     "ToolSpec",
     "TraceConfig",
     "TraceExporter",
@@ -192,9 +202,13 @@ __all__ = [
     "ValidationIssue",
     "WriterLeaseError",
     "load_harness_spec",
+    "make_clear_working_context_message",
+    "make_working_context_message",
     "new_id",
     "project_traces",
+    "provider_from_callable",
     "skill_view",
+    "tool",
     "utc_now",
     "with_result_reads",
 ]

@@ -15,6 +15,7 @@ from ..contracts import (
     SurfaceOp,
     ToolCall,
 )
+from ..contracts import message_to_data as _contract_message_to_data
 from .upcast import validate_event_schema
 
 SURFACE_LOG_INCLUDED_TYPES = (
@@ -79,23 +80,7 @@ def verify_idempotent_append(
     return tuple(committed)
 
 
-def message_to_data(message: Message) -> dict[str, Any]:
-    return {
-        "role": message.role,
-        "content": message.content,
-        "tool_calls": [
-            {
-                "call_id": call.call_id,
-                "name": call.name,
-                "arguments": call.arguments,
-                "operation_id": call.operation_id,
-            }
-            for call in message.tool_calls
-        ],
-        "tool_call_id": message.tool_call_id,
-        "name": message.name,
-        "provider_data": dict(message.provider_data),
-    }
+message_to_data = _contract_message_to_data
 
 
 def message_from_data(data: Mapping[str, Any]) -> Message:

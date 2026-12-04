@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 
-from test_providers import request
+from helpers import request
 
 from nextloop.execute.preview import PreviewChannel
 

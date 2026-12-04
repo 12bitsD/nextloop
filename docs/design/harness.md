@@ -303,7 +303,7 @@ The protocol version is `nextloop.stdio/v1`. Each stdout line contains one JSON-
 - `shutdown` is acknowledged before worker exit. `close()` does not drain active calls: process exit makes their effects uncertain and returns locked outcomes. Cancelling `close()` still completes protected cleanup first.
 - Frames are read in chunks without the asyncio default 64KiB line limit. Send and receive share a 16MiB protocol maximum. Python, Rust, and C++ conformance covers concurrent multi-MiB requests within that limit.
 
-Workers are reused across calls. `check` performs initialize/list handshakes but never `tools/call`. `lazy` starts a worker on first use and honors cancellation during the handshake; `eager` starts it during Harness setup or check. Only declared commands are started.
+Workers are reused across calls. `check` performs initialize/list handshakes but never `tools/call`. `Harness` loads worker catalogs once on first run so models receive their schemas; direct `StdioDriver`/`McpStdioRuntime` calls with `lazy` start a worker on first `execute()` and honor cancellation during the handshake, while `eager` starts workers during `Harness.check()`. Only declared commands are started.
 
 Workers inherit the parent environment except for `provider.api_key_env`, which is removed to prevent credential exposure. The parent Provider keeps access to the key.
 

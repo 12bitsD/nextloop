@@ -98,17 +98,44 @@ def outcome_text(call: ToolCall, outcome: ToolOutcome) -> str:
     return "[UNCERTAIN_EFFECT_HANGING]\n" + outcome.content
 
 
-def _utf8_prefix(data: bytes, limit: int) -> bytes:
-    page = data[:limit].decode("utf-8", errors="ignore").encode("utf-8")
-    if not page and data and limit > 0:
-        return data[:4].decode("utf-8", errors="ignore").encode("utf-8")
-    return page
+def _char_width(lead: int) -> int:
+    if lead < 0x80:
+        return 1
+    if lead < 0xE0:
+        return 2
+    if lead < 0xF0:
+        return 3
+    return 4
+
+
+def _utf8_prefix(data: bytes, limit: int, *, offset: int = 0) -> bytes:
+    if limit <= 0 or offset >= len(data):
+        return b""
+    start = offset
+    while start < len(data) and (data[start] & 0xC0) == 0x80:
+        start += 1
+    if start >= len(data):
+        return b""
+    first_width = _char_width(data[start])
+    if start + first_width > offset + limit:
+        return data[start : start + first_width]
+    end = min(len(data), offset + limit)
+    if end < len(data):
+        lead = end
+        while lead > start and (data[lead] & 0xC0) == 0x80:
+            lead -= 1
+        if lead + _char_width(data[lead]) > end:
+            end = lead
+    return data[start:end]
 
 
 def _utf8_suffix(data: bytes, limit: int) -> bytes:
-    if limit <= 0:
+    if limit <= 0 or not data:
         return b""
-    return data[-limit:].decode("utf-8", errors="ignore").encode("utf-8")
+    start = max(0, len(data) - limit)
+    while start < len(data) and (data[start] & 0xC0) == 0x80:
+        start += 1
+    return data[start:]
 
 
 @dataclass(frozen=True)
@@ -118,15 +145,18 @@ class ResultPage:
     next_offset: int | None
 
 
-def result_page(content: str, offset: int, limit: int) -> ResultPage:
-    data = content.encode("utf-8")
-    page = _utf8_prefix(data[offset:], limit)
+def result_page_bytes(data: bytes, offset: int, limit: int) -> ResultPage:
+    page = _utf8_prefix(data, limit, offset=offset)
     next_offset = offset + len(page)
     return ResultPage(
         content=page.decode("utf-8"),
         total_bytes=len(data),
         next_offset=next_offset if next_offset < len(data) else None,
     )
+
+
+def result_page(content: str, offset: int, limit: int) -> ResultPage:
+    return result_page_bytes(content.encode("utf-8"), offset, limit)
 
 
 def project_result_content(
@@ -140,7 +170,7 @@ def project_result_content(
         raise ValueError("Tool Result budget is too small for preview metadata")
     body_budget = limit - TOOL_RESULT_METADATA_BYTES
     if mode == ToolResultMode.PAGED:
-        page = result_page(content, 0, body_budget)
+        page = result_page_bytes(data, 0, body_budget)
         return (
             f"[Tool result page: event_id={event_id} total_bytes={total} "
             f"next_offset={page.next_offset}]\n"

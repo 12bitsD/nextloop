@@ -12,6 +12,7 @@ from ..contracts import (
     TRACE_SCHEMA,
     Event,
     EventStore,
+    EventType,
     ModelCallTrace,
     NewEvent,
     SessionDeletedError,
@@ -20,15 +21,15 @@ from ..contracts import (
     TraceRecord,
     TurnTrace,
 )
+from ..events.summary import SessionAttach, SessionSummary
 from ..events.trace import TraceProjector, project_traces
 from ..events.trace_ids import span_id, trace_id
 from ..execute.cleanup import wait_for_cleanup
+from .base import EventStoreWrapper
 from .capabilities import (
     HistoryCheck,
+    attach_session_writer,
     attach_writer_with_check,
-    read_event,
-    read_last_seq,
-    uses_last_seq_fallback,
 )
 
 TraceErrorHandler = Callable[[Exception, TraceRecord | None], None]
@@ -57,7 +58,7 @@ class StdoutExporter:
         stream.flush()
 
 
-class ObservingEventStore:
+class ObservingEventStore(EventStoreWrapper):
     def __init__(
         self,
         store: EventStore,
@@ -74,7 +75,7 @@ class ObservingEventStore:
             raise ValueError(
                 "max_queue_size and close_timeout must be positive"
             )
-        self._store = store
+        super().__init__(store)
         self._close_store = close_store
         self._exporters = tuple(exporters)
         self._close_exporters = tuple(close_exporters)
@@ -94,9 +95,6 @@ class ObservingEventStore:
         self._closed = False
         self._close_lock = asyncio.Lock()
         self.dropped_count = 0
-
-    async def session_ids(self) -> Sequence[str]:
-        return await self._store.session_ids()
 
     async def delete_session(self, session_id: str) -> None:
         async with self._activity_lock:
@@ -191,26 +189,6 @@ class ObservingEventStore:
                 self._report_error(exc, None)
             return epoch, last_seq, last_turn, history
 
-    @property
-    def lease_seconds(self) -> float | None:
-        return getattr(self._store, "lease_seconds", None)
-
-    @property
-    def last_seq_fallback(self) -> bool:
-        return uses_last_seq_fallback(self._store)
-
-    async def check_writer(self, session_id: str, writer_epoch: int) -> None:
-        await self._store.check_writer(session_id, writer_epoch)
-
-    async def renew_writer(self, session_id: str, writer_epoch: int) -> None:
-        await self._store.renew_writer(session_id, writer_epoch)
-
-    async def has_writer(self, session_id: str) -> bool:
-        return await self._store.has_writer(session_id)
-
-    async def load_surface(self, session_id: str) -> Sequence[Event]:
-        return await self._store.load_surface(session_id)
-
     async def load_recovery(self, session_id: str) -> Sequence[Event]:
         async with self._activity_lock:
             events = await self._store.load_recovery(session_id)
@@ -223,13 +201,46 @@ class ObservingEventStore:
                     self._report_error(exc, None)
             return events
 
-    async def get_event(self, session_id: str, event_id: str) -> Event | None:
-        return await read_event(
-            self._store, session_id, event_id, load_recovery=self.load_recovery
-        )
+    async def attach_session_writer(
+        self, session_id: str, *, input_id: str, content: str
+    ) -> SessionAttach | None:
+        async with self._activity_lock:
+            attached = await attach_session_writer(
+                self._store, session_id, input_id=input_id, content=content
+            )
+            if attached is not None and attached.initial_committed:
+                try:
+                    async with self._projector_lock:
+                        records = self._projector.feed(
+                            attached.initial_committed
+                        )
+                        self._seeded_sessions.add(session_id)
+                    for record in records:
+                        self._enqueue(record)
+                except Exception as exc:
+                    self._report_error(exc, None)
+            return attached
 
-    async def last_seq(self, session_id: str) -> int:
-        return await read_last_seq(self._store, session_id)
+    async def load_session_state(
+        self, session_id: str
+    ) -> tuple[SessionSummary, tuple[Event, ...]] | None:
+        loader = getattr(self._store, "load_session_state", None)
+        return await loader(session_id) if callable(loader) else None
+
+    async def load_turn_range(
+        self, session_id: str, from_turn: int, to_turn: int | None
+    ) -> Sequence[Event]:
+        loader = getattr(self._store, "load_turn_range", None)
+        if callable(loader):
+            return cast(
+                "Sequence[Event]", await loader(session_id, from_turn, to_turn)
+            )
+        return tuple(
+            event
+            for event in await self.load_recovery(session_id)
+            if event.turn >= from_turn
+            and (to_turn is None or event.turn <= to_turn)
+        )
 
     async def append(
         self,
@@ -519,6 +530,23 @@ async def query_history(
     from_turn: int = 1,
     to_turn: int | None = None,
 ) -> tuple[TraceRecord, ...]:
+    load_range = getattr(store, "load_turn_range", None)
+    if callable(load_range):
+        sliced = await load_range(session_id, from_turn, to_turn)
+        has_cross_turn = any(
+            event.event_type == EventType.RECONCILIATION_RESULT
+            or (
+                event.payload.get("origin_turn") is not None
+                and int(event.payload["origin_turn"]) < from_turn
+            )
+            or (
+                event.event_type == EventType.TOOL_RESULT
+                and event.payload.get("origin_kind") == "approval"
+            )
+            for event in sliced
+        )
+        if not has_cross_turn:
+            return project_traces(sliced)
     events = await store.load_recovery(session_id)
     return tuple(
         record

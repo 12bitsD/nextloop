@@ -233,6 +233,64 @@ class Harness:
         )
         return await self.loop.run(context)
 
+    @classmethod
+    def create(
+        cls,
+        *,
+        provider: ModelProvider,
+        store: EventStore | None = None,
+        tools: ToolRuntime | Sequence[Any] = (),
+        system_prompt: str = "You are a helpful assistant.",
+        config: LoopConfig | None = None,
+        delivery: DeliveryOwner | None = None,
+        session_id: str | None = None,
+        exporter: TraceExporterInput
+        | Sequence[TraceExporterInput]
+        | None = None,
+    ) -> Harness:
+        runtime = (
+            cast("ToolRuntime", tools)
+            if hasattr(tools, "catalog") and hasattr(tools, "execute")
+            else ToolRegistry.from_callables(list(tools))
+        )
+        spec = HarnessSpec(
+            schema=HARNESS_SCHEMA,
+            min_nextloop=API_VERSION,
+            provider=ProviderConfig(
+                protocol="custom",
+                model_id="custom",
+                base_url="",
+                api_key_env="",
+            ),
+            store=StoreConfig(driver="memory" if store is None else "custom"),
+            loop=config or LoopConfig(system_prompt=system_prompt),
+        )
+        return cls(
+            spec,
+            session_id=session_id,
+            exporter=exporter,
+            provider=provider,
+            store=store,
+            delivery=delivery,
+            tools=runtime,
+        )
+
+    async def __aenter__(self) -> Harness:
+        return self
+
+    async def __aexit__(
+        self, exc_type: object, exc: object, traceback: object
+    ) -> None:
+        await self.close()
+
+    async def _prepare_tools(self) -> ToolRuntime:
+        if self._all_tools is None:
+            if isinstance(self.tools, CompositeToolRuntime):
+                await self.tools.start()
+            self._runtime_with_skills()
+        assert self._all_tools is not None
+        return self._all_tools
+
     async def _make_context(
         self,
         initial_input: str,
@@ -241,8 +299,7 @@ class Harness:
         preview: PreviewSink | None,
         parameters: Mapping[str, Any] | None = None,
     ) -> TurnContext:
-        await self.check()
-        assert self._all_tools is not None
+        all_tools = await self._prepare_tools()
         loop_config = self._loop_config()
         if parameters is not None:
             try:
@@ -260,7 +317,7 @@ class Harness:
             config=loop_config,
             store=self.store,
             provider=provider,
-            tools=self._all_tools,
+            tools=all_tools,
             delivery=self.delivery,
             input_id=input_id if input_id is not None else new_id("in"),
             preview=preview,
@@ -317,11 +374,18 @@ class Harness:
         *,
         initial_input: str = "Reconcile uncertain operation",
         input_id: str | None = None,
+        parameters: Mapping[str, Any] | None = None,
+        continue_turn: bool = False,
     ) -> TurnOutcome:
         context = await self._make_context(
-            initial_input, input_id=input_id, preview=None
+            initial_input,
+            input_id=input_id,
+            preview=None,
+            parameters=parameters,
         )
-        return await self.loop.retry_operation(context, operation_id)
+        return await self.loop.retry_operation(
+            context, operation_id, continue_turn=continue_turn
+        )
 
     async def resource_locks(self) -> frozenset[str]:
         return await self.loop.resource_locks(self.session_id, self.store)
@@ -538,7 +602,14 @@ def load_harness_spec(path: str | Path) -> HarnessSpec:
         loop = LoopConfig(**loop_values)
     except TypeError as exc:
         raise HarnessError(f"{source}: loop: {exc}") from exc
-    _validate_loop(loop, source)
+    except ValueError as exc:
+        raise HarnessError(f"{source}: {exc}") from exc
+    if loop.tool_result_bytes < TOOL_RESULT_MIN_BYTES:
+        _fail(
+            source,
+            "loop.tool_result_bytes",
+            "must be >= 256 for preview metadata",
+        )
 
     tools_raw = raw.get("tools", [])
     if not isinstance(tools_raw, list) or not all(
@@ -772,89 +843,6 @@ def _check_reserved_parameters(
         check_reserved_parameters(raw)
     except ValueError as exc:
         _fail(source, prefix, str(exc))
-
-
-# bits:explain(BCS003): config dispatch; split duplicates validation; keep API
-def _validate_loop(config: LoopConfig, source: Path) -> None:
-    for name in ("system_prompt", "compaction_prompt"):
-        # bits:allow(BCS007): Python has no brace blocks
-        if not isinstance(getattr(config, name), str):
-            _fail(source, f"loop.{name}", "must be a string")
-    for name in (
-        "context_window",
-        "max_parallel_tools",
-        "max_provider_attempts",
-        "tool_result_bytes",
-        "tool_result_full_max_bytes",
-    ):
-        # bits:allow(BCS007): Python has no brace blocks
-        value = getattr(config, name)
-        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-            _fail(source, f"loop.{name}", "must be a positive integer")
-    for name in (
-        "max_protocol_corrections",
-        "max_pending_inputs",
-        "output_reserve",
-        "pacing_step_interval",
-    ):
-        # bits:allow(BCS007): Python has no brace blocks
-        value = getattr(config, name)
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            _fail(source, f"loop.{name}", "must be a nonnegative integer")
-    for name in (
-        "max_steps",
-        "max_model_calls",
-        "max_input_tokens",
-        "max_output_tokens",
-        "max_total_tokens",
-    ):
-        # bits:allow(BCS007): Python has no brace blocks
-        value = getattr(config, name)
-        if value is not None and (
-            not isinstance(value, int) or isinstance(value, bool) or value <= 0
-        ):
-            _fail(source, f"loop.{name}", "must be null or a positive integer")
-    value = config.max_tool_calls
-    if value is not None and (
-        not isinstance(value, int) or isinstance(value, bool) or value < 0
-    ):
-        _fail(
-            source,
-            "loop.max_tool_calls",
-            "must be null or a nonnegative integer",
-        )
-    deadline = config.turn_deadline_seconds
-    if deadline is not None and (
-        not isinstance(deadline, (int, float))
-        or isinstance(deadline, bool)
-        or deadline <= 0
-    ):
-        _fail(
-            source,
-            "loop.turn_deadline_seconds",
-            "must be null or a positive number",
-        )
-    if config.tool_result_bytes < TOOL_RESULT_MIN_BYTES:
-        _fail(
-            source,
-            "loop.tool_result_bytes",
-            "must be >= 256 for preview metadata",
-        )
-    if config.tool_result_full_max_bytes < config.tool_result_bytes:
-        _fail(
-            source,
-            "loop.tool_result_full_max_bytes",
-            "must be >= loop.tool_result_bytes",
-        )
-    backoff = config.retry_backoff_seconds
-    if (
-        not isinstance(backoff, (int, float))
-        or isinstance(backoff, bool)
-        or backoff < 0
-    ):
-        _fail(
-            source, "loop.retry_backoff_seconds", "must be a nonnegative number"
-        )
 
 
 def _version_tuple(

@@ -10,8 +10,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from helpers import FakeDelivery, FakeProvider, config
-from test_loop import call, context, registry
+from helpers import FakeDelivery, FakeProvider, call, config, context, registry
 
 import nextloop.driver as driver_module
 from nextloop import (

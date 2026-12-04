@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import runpy
 import threading
 import time
 from pathlib import Path
@@ -25,6 +26,7 @@ from nextloop import (
     NewEvent,
     ObservingEventStore,
     ProviderError,
+    SQLiteOutbox,
     SurfaceOp,
     TimingSource,
     ToolCallTrace,
@@ -40,6 +42,7 @@ from nextloop.adapters.observing import query_history
 from nextloop.contracts import Message, ToolCall
 from nextloop.events.project import message_to_data
 from nextloop.events.trace import project_traces
+from nextloop.testing import InjectedCrash
 
 
 class StreamingProvider:
@@ -974,3 +977,135 @@ async def test_slow_sync_exporter_does_not_block_steer_or_cancel():
     outcome = await asyncio.wait_for(running, timeout=0.2)
     assert outcome.status == TurnStatus.CANCELLED
     await store.close()
+
+
+_example = runpy.run_path("examples/observability_adapter.py")
+
+
+MetadataExporter = _example["MetadataExporter"]
+
+
+ScriptedProvider = _example["ScriptedProvider"]
+
+
+make_spec = _example["make_spec"]
+
+
+make_tools = _example["make_tools"]
+
+
+record_key = _example["record_key"]
+
+
+run_demo = _example["run_demo"]
+
+
+async def test_observability_adapter_integration(tmp_path):
+    result = await run_demo(tmp_path / "outbox.sqlite3")
+
+    assert result["status"] == "succeeded"
+    assert result["outbox_exported"] == 4
+    assert result["replay_exported"] == 0
+    assert result["online"] == result["outbox"]
+    assert [record["type"] for record in result["online"]] == [
+        "model_call",
+        "tool_call",
+        "model_call",
+        "turn",
+    ]
+
+    model_calls = [
+        record for record in result["online"] if record["type"] == "model_call"
+    ]
+    assert all(record["ttft_ms"] is not None for record in model_calls)
+    assert all(record["model"] == "scripted-model" for record in model_calls)
+
+    exported = json.dumps(result["online"])
+    assert "sensitive-tool-output" not in exported
+    assert "sensitive-final-output" not in exported
+    assert "arguments" not in exported
+    assert "final_content" not in exported
+
+    store = InMemoryEventStore()
+    ownership_exporter = MetadataExporter()
+    harness = Harness(
+        make_spec(),
+        session_id="observability-demo",
+        provider=ScriptedProvider(),
+        store=store,
+        tools=make_tools(),
+        exporter=ownership_exporter,
+    )
+    await harness.run("Run the demo", input_id="observability-demo-1")
+    await harness.close()
+
+    assert ownership_exporter.closed is False
+    ownership_exporter.close()
+    assert ownership_exporter.closed is True
+
+    class CrashBeforeCursor(SQLiteOutbox):
+        def _advance(self, session_id, seq):
+            raise InjectedCrash("before cursor commit")
+
+    exporter = MetadataExporter()
+    path = str(tmp_path / "crash-outbox.sqlite3")
+    crashing = CrashBeforeCursor(store, path, [exporter])
+    with pytest.raises(InjectedCrash):
+        await crashing.export_pending()
+    crashing.close()
+
+    replay = SQLiteOutbox(store, path, [exporter])
+    report = await replay.export_pending()
+    replay.close()
+
+    assert report.exported == 4
+    assert len(exporter.records) == 4
+    traces = project_traces(await store.load_recovery("observability-demo"))
+    keys = [record_key(trace) for trace in traces]
+    assert len(keys) == len(set(keys)) == 4
+
+
+class HangingCloseExporter:
+    def __init__(self):
+        self.flushed = False
+
+    def export(self, trace):
+        pass
+
+    def flush(self):
+        self.flushed = True
+
+    async def close(self):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_exporter_close_is_bounded_and_can_be_retried():
+    exporter = HangingCloseExporter()
+    store = ObservingEventStore(
+        InMemoryEventStore(),
+        [exporter],
+        close_exporters=[exporter],
+        close_timeout=0.02,
+    )
+
+    await asyncio.wait_for(store.close(), timeout=0.2)
+    assert not store._closed
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_exporter_close_propagates():
+    exporter = HangingCloseExporter()
+    store = ObservingEventStore(
+        InMemoryEventStore(),
+        [exporter],
+        close_exporters=[exporter],
+        close_timeout=0.2,
+    )
+    closing = asyncio.create_task(store.close())
+    await asyncio.sleep(0.01)
+    closing.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(closing, timeout=0.5)
+    assert not store._closed

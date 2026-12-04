@@ -113,9 +113,27 @@ EXPECTED_ROOT_EXPORTS = frozenset(
 )
 
 
+ADDED_ROOT_EXPORTS = frozenset(
+    {
+        "EventStoreWrapper",
+        "FilteredToolRuntime",
+        "ToolRuntimeWrapper",
+        "make_clear_working_context_message",
+        "make_working_context_message",
+        "provider_from_callable",
+        "tool",
+    }
+)
+
+
 def test_root_reexports_match_the_frozen_contract():
-    assert frozenset(nextloop.__all__) == EXPECTED_ROOT_EXPORTS
-    assert len(nextloop.__all__) == len(EXPECTED_ROOT_EXPORTS)
+    assert frozenset(nextloop.__all__) >= EXPECTED_ROOT_EXPORTS
+    assert frozenset(nextloop.__all__) == (
+        EXPECTED_ROOT_EXPORTS | ADDED_ROOT_EXPORTS
+    )
+    assert len(nextloop.__all__) == len(
+        EXPECTED_ROOT_EXPORTS | ADDED_ROOT_EXPORTS
+    )
     assert all(hasattr(nextloop, name) for name in EXPECTED_ROOT_EXPORTS)
     for module_name, names in (
         ("nextloop.contracts", ("EventStore", "ModelProvider", "TurnContext")),
@@ -156,6 +174,8 @@ def test_root_reexports_match_the_frozen_contract():
                 "ResponseAction",
                 "ResponseDecision",
                 "decide_response",
+                "make_clear_working_context_message",
+                "make_working_context_message",
                 "project_events",
                 "project_traces",
                 "repair_events",
@@ -167,12 +187,14 @@ def test_root_reexports_match_the_frozen_contract():
             "nextloop.adapters",
             {
                 "AnthropicProvider",
+                "EventStoreWrapper",
                 "InMemoryEventStore",
                 "ObservingEventStore",
                 "OpenAIProvider",
                 "SQLiteEventStore",
                 "SQLiteOutbox",
                 "StdoutExporter",
+                "provider_from_callable",
             },
         ),
         (
@@ -180,12 +202,15 @@ def test_root_reexports_match_the_frozen_contract():
             {
                 "BatchExecutor",
                 "BatchResult",
+                "FilteredToolRuntime",
                 "ModelCaller",
                 "ModelCallResult",
                 "ToolContext",
                 "ToolRegistry",
+                "ToolRuntimeWrapper",
                 "ValidatedCall",
                 "ValidationIssue",
+                "tool",
             },
         ),
         (

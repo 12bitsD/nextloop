@@ -18,7 +18,8 @@ from nextloop import (
     ToolConfig,
     UncertainHanging,
 )
-from nextloop.execute.stdio import MAX_FRAME_BYTES, _read_frame
+from nextloop.execute.stdio import MAX_FRAME_BYTES
+from nextloop.execute.stdio_transport import read_frame as _read_frame
 
 ROOT = Path(__file__).parents[1]
 

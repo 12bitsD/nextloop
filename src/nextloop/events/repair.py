@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -25,11 +25,11 @@ class RepairDecision:
 
 
 def active_resource_locks(events: Sequence[Event]) -> frozenset[str]:
-    locks: set[str] = set()
+    holders: dict[str, set[str]] = {}
     for event in events:
         # bits:allow(BCS007): Python has no brace blocks
         if event.event_type == EventType.RESOURCE_RELEASED:
-            locks.discard(str(event.payload.get("resource", "")))
+            holders.pop(str(event.payload.get("resource", "")), None)
             continue
         if event.event_type not in (
             EventType.TOOL_RESULT,
@@ -39,16 +39,24 @@ def active_resource_locks(events: Sequence[Event]) -> frozenset[str]:
         outcome = event.payload.get("outcome", {})
         if not isinstance(outcome, dict):
             continue
+        operation_id = str(
+            event.payload.get("operation_id")
+            or f"{event.turn}:{event.step}:{event.payload.get('call_id')}"
+        )
         kind = outcome.get("kind")
-        if (
-            kind == "uncertain_hanging"
-            or kind == "cancelled"
-            and not outcome.get("settled", False)
+        if kind == "uncertain_hanging" or (
+            kind == "cancelled" and not outcome.get("settled", False)
         ):
-            locks.update(outcome.get("resource_locks", ()))
+            for resource in outcome.get("resource_locks", ()):
+                holders.setdefault(str(resource), set()).add(operation_id)
         elif kind == "completed":
-            locks.difference_update(outcome.get("release_resources", ()))
-    return frozenset(locks)
+            for resource in outcome.get("release_resources", ()):
+                remaining = holders.get(str(resource))
+                if remaining is not None:
+                    remaining.discard(operation_id)
+                    if not remaining:
+                        holders.pop(str(resource), None)
+    return frozenset(resource for resource, owners in holders.items() if owners)
 
 
 def _recover_assistant_calls(
@@ -155,6 +163,58 @@ def _recover_orphan_calls(
     return new_events
 
 
+def _recover_undispatched_approval_calls(
+    turn: int,
+    events: Sequence[Event],
+    approvals: Mapping[str, Event],
+) -> list[NewEvent]:
+    new_events: list[NewEvent] = []
+    for grant in events:
+        if grant.event_type != EventType.APPROVAL_GRANTED:
+            continue
+        request = approvals.get(str(grant.payload.get("approval_id")))
+        if request is None:
+            continue
+        items = request.payload["items"]
+        req_ops = {str(item["operation_id"]) for item in items}
+        dispatched = {
+            str(event.payload.get("operation_id"))
+            for event in events
+            if event.event_type == EventType.TOOL_CALL
+            and event.payload.get("operation_id") in req_ops
+        }
+        if not dispatched:
+            continue
+        for item in items:
+            if str(item["operation_id"]) in dispatched:
+                continue
+            call = ToolCall(
+                call_id=str(item["call_id"]),
+                name=str(item["name"]),
+                arguments=str(item["arguments"]),
+                operation_id=str(item["operation_id"]),
+            )
+            event = outcome_event(
+                call,
+                Skipped("Interrupted before Runtime dispatch"),
+                turn=turn,
+                step=grant.step,
+                recovered=True,
+            )
+            new_events.append(
+                replace(
+                    event,
+                    payload={
+                        **event.payload,
+                        "origin_turn": request.payload["origin_turn"],
+                        "origin_step": request.payload["origin_step"],
+                        "origin_kind": "approval",
+                    },
+                )
+            )
+    return new_events
+
+
 def _interrupted_step_events(
     turn: int, started_steps: set[int], ended_steps: set[int]
 ) -> list[NewEvent]:
@@ -169,7 +229,11 @@ def _interrupted_step_events(
     ]
 
 
-def _repair_turn(turn: int, events: Sequence[Event]) -> list[NewEvent]:
+def _repair_turn(
+    turn: int,
+    events: Sequence[Event],
+    approvals: Mapping[str, Event],
+) -> list[NewEvent]:
     started_steps = {
         event.step
         for event in events
@@ -203,6 +267,9 @@ def _repair_turn(turn: int, events: Sequence[Event]) -> list[NewEvent]:
         _recover_orphan_calls(turn, calls_started, results, proposed)
     )
     new_events.extend(
+        _recover_undispatched_approval_calls(turn, events, approvals)
+    )
+    new_events.extend(
         _interrupted_step_events(turn, started_steps, ended_steps)
     )
     new_events.append(
@@ -225,11 +292,16 @@ def repair_events(events: Sequence[Event]) -> RepairDecision:
     closed = {
         event.turn for event in events if event.event_type == EventType.TURN_END
     }
+    approvals = {
+        str(event.payload["approval_id"]): event
+        for event in events
+        if event.event_type == EventType.APPROVAL_REQUESTED
+    }
     interrupted = sorted(set(starts) - closed)
     new_events: list[NewEvent] = []
     for turn in interrupted:
         turn_events = [event for event in events if event.turn == turn]
-        new_events.extend(_repair_turn(turn, turn_events))
+        new_events.extend(_repair_turn(turn, turn_events, approvals))
     existing_locks = set(active_resource_locks(events))
     for event in new_events:
         if event.event_type in (

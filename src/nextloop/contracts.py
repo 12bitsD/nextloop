@@ -108,11 +108,13 @@ class ProviderError(NextloopError):
         # bits:allow(BCS004): established API/test-double signature
         partial_output: bool = False,
         code: str | None = None,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.partial_output = partial_output
         self.code = code
+        self.retry_after_seconds = retry_after_seconds
 
 
 class SurfaceOp(StrEnum):
@@ -207,6 +209,16 @@ class ToolCall:
     name: str
     arguments: str
     operation_id: str | None = None
+
+    @classmethod
+    def create(
+        cls, name: str, call_id: str | None = None, /, **arguments: Any
+    ) -> ToolCall:
+        return cls(
+            call_id or new_id("call"),
+            name,
+            json.dumps(arguments, ensure_ascii=False),
+        )
 
 
 @dataclass(frozen=True)
@@ -453,7 +465,19 @@ class PreviewSink(Protocol):
     def publish(self, event: PreviewEvent) -> None: ...
 
 
-def canonical_message_data(message: Message) -> dict[str, Any]:
+def canonical_json_str(value: Any) -> str:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
+def canonical_json_bytes(value: Any) -> bytes:
+    return canonical_json_str(value).encode("utf-8")
+
+
+def message_to_data(
+    message: Message, *, include_operation_id: bool = True
+) -> dict[str, Any]:
     return {
         "role": message.role,
         "content": message.content,
@@ -462,6 +486,11 @@ def canonical_message_data(message: Message) -> dict[str, Any]:
                 "call_id": call.call_id,
                 "name": call.name,
                 "arguments": call.arguments,
+                **(
+                    {"operation_id": call.operation_id}
+                    if include_operation_id
+                    else {}
+                ),
             }
             for call in message.tool_calls
         ],
@@ -469,6 +498,10 @@ def canonical_message_data(message: Message) -> dict[str, Any]:
         "name": message.name,
         "provider_data": dict(message.provider_data),
     }
+
+
+def canonical_message_data(message: Message) -> dict[str, Any]:
+    return message_to_data(message, include_operation_id=False)
 
 
 @dataclass(frozen=True)
@@ -499,9 +532,7 @@ class CandidateRequest:
                 canonical_message_data(message) for message in self.messages
             ],
         }
-        canonical = json.dumps(
-            data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
+        canonical = canonical_json_bytes(data)
         object.__setattr__(self, "_canonical_bytes_cache", canonical)
         return canonical
 
@@ -587,10 +618,16 @@ class TurnStatus(StrEnum):
     APPROVAL_PENDING = "approval_pending"
 
 
+DEFAULT_COMPACTION_PROMPT = (
+    "Summarize the conversation into a compact task state for continuation: "
+    "goal, constraints, decisions made, tool/resource state, and next steps."
+)
+
+
 @dataclass(frozen=True)
 class LoopConfig:
     system_prompt: str
-    compaction_prompt: str = ""
+    compaction_prompt: str = DEFAULT_COMPACTION_PROMPT
     bootstrap_messages: tuple[Message, ...] = ()
     context_window: int = 128_000
     output_reserve: int = 4_096
@@ -611,6 +648,83 @@ class LoopConfig:
     max_pending_inputs: int = 100
     parameters: Mapping[str, Any] = field(default_factory=dict)
     compaction_parameters: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in ("system_prompt", "compaction_prompt"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"loop.{name}: must be a string")
+        for name in (
+            "context_window",
+            "max_parallel_tools",
+            "max_provider_attempts",
+            "tool_result_bytes",
+            "tool_result_full_max_bytes",
+        ):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value <= 0
+            ):
+                raise ValueError(f"loop.{name}: must be a positive integer")
+        for name in (
+            "max_protocol_corrections",
+            "max_pending_inputs",
+            "output_reserve",
+            "pacing_step_interval",
+        ):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+            ):
+                raise ValueError(f"loop.{name}: must be a nonnegative integer")
+        for name in (
+            "max_steps",
+            "max_model_calls",
+            "max_input_tokens",
+            "max_output_tokens",
+            "max_total_tokens",
+        ):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value <= 0
+            ):
+                raise ValueError(
+                    f"loop.{name}: must be null or a positive integer"
+                )
+        if self.max_tool_calls is not None and (
+            not isinstance(self.max_tool_calls, int)
+            or isinstance(self.max_tool_calls, bool)
+            or self.max_tool_calls < 0
+        ):
+            raise ValueError(
+                "loop.max_tool_calls: must be null or a nonnegative integer"
+            )
+        if self.turn_deadline_seconds is not None and (
+            not isinstance(self.turn_deadline_seconds, (int, float))
+            or isinstance(self.turn_deadline_seconds, bool)
+            or self.turn_deadline_seconds <= 0
+        ):
+            raise ValueError(
+                "loop.turn_deadline_seconds: must be null or a positive number"
+            )
+        if self.tool_result_full_max_bytes < self.tool_result_bytes:
+            raise ValueError(
+                "loop.tool_result_full_max_bytes: "
+                "must be >= loop.tool_result_bytes"
+            )
+        if (
+            not isinstance(self.retry_backoff_seconds, (int, float))
+            or isinstance(self.retry_backoff_seconds, bool)
+            or self.retry_backoff_seconds < 0
+        ):
+            raise ValueError(
+                "loop.retry_backoff_seconds: must be a nonnegative number"
+            )
 
 
 @dataclass(frozen=True)
@@ -692,6 +806,9 @@ class TurnOutcome:
     step: int
     final_message_id: str | None = None
     error: str | None = None
+    content: str | None = None
+    reason: str | None = None
+    approval_id: str | None = None
 
 
 @dataclass(frozen=True)

@@ -7,8 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from helpers import FakeDelivery, FakeProvider, config
-from test_loop import call, context, registry
+from helpers import FakeDelivery, FakeProvider, call, config, context, registry
 
 from nextloop import (
     AgentLoop,

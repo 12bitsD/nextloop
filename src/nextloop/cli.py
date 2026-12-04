@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     smoke = commands.add_parser("smoke", help="run one model-backed Turn")
     smoke.add_argument("harness")
     smoke.add_argument("--input", required=True)
+    smoke.add_argument("--session-id")
     return parser
 
 
@@ -85,7 +86,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 async def _dispatch(args: argparse.Namespace) -> Any:
-    harness = Harness.load(args.harness)
+    harness = Harness.load(
+        args.harness, session_id=getattr(args, "session_id", None)
+    )
     try:
         match args.command:
             case "check":
@@ -105,16 +108,18 @@ async def _dispatch(args: argparse.Namespace) -> Any:
 
 async def _dispatch_tools(harness: Harness, args: argparse.Namespace) -> Any:
     await harness.check()
+    assert harness._all_tools is not None
+    runtime = harness._all_tools
     if args.tools_command == "list":
-        return [_tool_spec_dict(spec) for spec in harness.tools.catalog()]
+        return [_tool_spec_dict(spec) for spec in runtime.catalog()]
     if args.tools_command == "call":
         call = ToolCall("cli_call", args.name, args.arguments)
-        _, issues = harness.tools.validate([call])
+        validated, issues = runtime.validate([call])
         if issues:
             raise NextloopError("; ".join(issue.message for issue in issues))
-        outcome = await harness.tools.execute(
+        outcome = await runtime.execute(
             call,
-            json.loads(args.arguments),
+            validated[0].arguments,
             session_id="cli",
             turn=0,
             step=0,
@@ -157,6 +162,7 @@ def _turn_outcome(outcome: TurnOutcome) -> dict[str, Any]:
         "turn": outcome.turn,
         "step": outcome.step,
         "final_message_id": outcome.final_message_id,
+        "content": outcome.content,
         "error": outcome.error,
     }
 
@@ -168,8 +174,11 @@ def _print_human(args: argparse.Namespace, result: Any) -> None:
             print("Tools: " + (", ".join(result["tools"]) or "none"))
             print("Skills: " + (", ".join(result["skills"]) or "none"))
         case "smoke":
-            target = result.get("error") or result.get("final_message_id")
-            print(f"{result['status']}: {target}")
+            if result.get("content"):
+                print(result["content"])
+            else:
+                target = result.get("error") or result.get("final_message_id")
+                print(f"{result['status']}: {target}")
         case "tools":
             _print_tools_human(args, result)
         case "skills":

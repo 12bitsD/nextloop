@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
-from test_providers import openai_chunk, request
+from helpers import openai_chunk, request
 
 from nextloop import (
     AnthropicProvider,
@@ -301,8 +301,7 @@ async def test_harness_run_overrides_parameters_end_to_end(
 
 @pytest.mark.asyncio
 async def test_loop_applies_inference_and_compaction_parameters():
-    from helpers import FakeDelivery, FakeProvider, config
-    from test_loop import context, registry
+    from helpers import FakeDelivery, FakeProvider, config, context, registry
 
     from nextloop import AgentLoop, InMemoryEventStore, ModelResponse
 
@@ -524,8 +523,7 @@ def test_providers_reject_falsey_non_mapping_defaults(
 
 @pytest.mark.asyncio
 async def test_harness_resume_applies_parameter_overrides(tmp_path):
-    from helpers import FakeProvider
-    from test_loop import call
+    from helpers import FakeProvider, call
 
     from nextloop import (
         ApprovalPolicy,
@@ -597,8 +595,7 @@ async def test_harness_resume_applies_parameter_overrides(tmp_path):
 
 @pytest.mark.asyncio
 async def test_compaction_none_removes_provider_default_in_wire_body():
-    from helpers import FakeDelivery
-    from test_loop import context, registry
+    from helpers import FakeDelivery, context, registry
 
     from nextloop import AgentLoop, InMemoryEventStore, LoopConfig, TurnStatus
 

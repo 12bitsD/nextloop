@@ -656,9 +656,8 @@ async def main():
             else None,
         },
     }
-    destination = Path(
-        "docs/research/real-eval-2026-11-13/resilience-results.json"
-    )
+    destination = Path(".local/eval/resilience-results.json")
+    destination.parent.mkdir(parents=True, exist_ok=True)
     await asyncio.to_thread(
         destination.write_text,
         json.dumps(

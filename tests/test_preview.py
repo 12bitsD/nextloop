@@ -6,9 +6,14 @@ import time
 
 import httpx
 import pytest
-from helpers import FakeDelivery, FakeProvider
-from test_loop import context, registry
-from test_providers import openai_chunk, request
+from helpers import (
+    FakeDelivery,
+    FakeProvider,
+    context,
+    openai_chunk,
+    registry,
+    request,
+)
 
 from nextloop import (
     AgentLoop,

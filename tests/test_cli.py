@@ -134,7 +134,7 @@ def test_cli_human_output(
     assert capsys.readouterr().out.strip() == "Read only body."
 
     assert main(["smoke", str(config), "--input", "hello"]) == 0
-    assert capsys.readouterr().out.startswith("succeeded: final_")
+    assert capsys.readouterr().out.strip() == "done"
 
 
 @pytest.mark.asyncio

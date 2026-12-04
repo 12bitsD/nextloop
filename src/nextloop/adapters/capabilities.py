@@ -1,42 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Protocol, cast, runtime_checkable
+from typing import cast
 
 from ..contracts import Event, EventStore, NewEvent
+from ..events.summary import SessionAttach
 
 HistoryCheck = Callable[[Sequence[Event]], None]
-
-
-@runtime_checkable
-class EventPointReader(Protocol):
-    async def get_event(
-        self, session_id: str, event_id: str
-    ) -> Event | None: ...
-
-
-@runtime_checkable
-class EventTailReader(Protocol):
-    async def last_seq(self, session_id: str) -> int: ...
-
-
-@runtime_checkable
-class LeasedEventStore(Protocol):
-    @property
-    def lease_seconds(self) -> float | None: ...
-
-
-@runtime_checkable
-class CheckedAttachEventStore(Protocol):
-    async def attach_writer_checked(
-        self,
-        session_id: str,
-        check: HistoryCheck,
-        *,
-        # bits:allow(BCS004): established API/test-double signature
-        force: bool = False,
-        initial_events: Sequence[NewEvent] = (),
-    ) -> tuple[int, int, int, Sequence[Event]]: ...
 
 
 async def read_event(
@@ -65,6 +35,22 @@ async def read_last_seq(store: EventStore, session_id: str) -> int:
 def uses_last_seq_fallback(store: EventStore) -> bool:
     return not callable(getattr(store, "last_seq", None)) or bool(
         getattr(store, "last_seq_fallback", False)
+    )
+
+
+def supports_session_attach(store: EventStore) -> bool:
+    return callable(getattr(store, "attach_session_writer", None))
+
+
+async def attach_session_writer(
+    store: EventStore, session_id: str, *, input_id: str, content: str
+) -> SessionAttach | None:
+    attach = getattr(store, "attach_session_writer", None)
+    if not callable(attach):
+        return None
+    return cast(
+        SessionAttach | None,
+        await attach(session_id, input_id=input_id, content=content),
     )
 
 
