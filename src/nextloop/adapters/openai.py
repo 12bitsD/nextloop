@@ -161,21 +161,28 @@ class OpenAIProvider(SSEProvider):
                             },
                         )
                         function = fragment.get("function") or {}
-                        preview = {"channel": "tool_call", "index": index}
-                        if fragment.get("id"):
-                            current["id"] = str(fragment["id"])
-                            preview["call_id"] = current["id"]
-                        if function.get("name"):
-                            current["name_parts"].append(str(function["name"]))
-                            preview["name_delta"] = str(function["name"])
-                        if function.get("arguments"):
-                            current["arg_parts"].append(
-                                str(function["arguments"])
-                            )
-                            preview["arguments_delta"] = str(
-                                function["arguments"]
-                            )
+                        call_id = fragment.get("id")
+                        if call_id:
+                            current["id"] = str(call_id)
+                        name_delta = function.get("name")
+                        if name_delta:
+                            current["name_parts"].append(str(name_delta))
+                        arguments_delta = function.get("arguments")
+                        if arguments_delta:
+                            current["arg_parts"].append(str(arguments_delta))
                         if emit is not None:
+                            preview: dict[str, Any] = {
+                                "channel": "tool_call",
+                                "index": index,
+                            }
+                            if call_id:
+                                preview["call_id"] = current["id"]
+                            if name_delta:
+                                preview["name_delta"] = str(name_delta)
+                            if arguments_delta:
+                                preview["arguments_delta"] = str(
+                                    arguments_delta
+                                )
                             emit(preview)
                     raw_finish_reason = choice.get("finish_reason")
                     if raw_finish_reason is not None:
