@@ -214,6 +214,66 @@ async def test_parallel_rolling_pool_dispatches_full_initial_window_on_stop() ->
 
 
 @pytest.mark.asyncio
+async def test_parallel_rolling_pool_drains_siblings_when_one_task_raises() -> (
+    None
+):
+    from nextloop import ToolRuntimeWrapper
+    from nextloop.execute import BatchExecutor
+
+    tools = ToolRegistry()
+    peer_started = asyncio.Event()
+    release_peer = asyncio.Event()
+    peer_cancelled = False
+
+    class BoomError(RuntimeError):
+        pass
+
+    async def peer(arguments: dict, ctx: object) -> Completed:
+        nonlocal peer_cancelled
+        peer_started.set()
+        try:
+            await release_peer.wait()
+        except asyncio.CancelledError:
+            peer_cancelled = True
+            raise
+        return Completed("unreachable")
+
+    tools.register(
+        ToolSpec(
+            "boom", "boom", {"type": "object"}, mode=ToolExecutionMode.PARALLEL
+        ),
+        lambda arguments, ctx: Completed("unused"),
+    )
+    tools.register(
+        ToolSpec(
+            "peer", "peer", {"type": "object"}, mode=ToolExecutionMode.PARALLEL
+        ),
+        peer,
+    )
+
+    class CrashingRuntime(ToolRuntimeWrapper):
+        async def execute(self, call, arguments, **kwargs):
+            if call.name == "boom":
+                await peer_started.wait()
+                raise BoomError("crash")
+            return await super().execute(call, arguments, **kwargs)
+
+    executor = BatchExecutor(CrashingRuntime(tools), 2)
+    with pytest.raises(BoomError):
+        await executor.execute(
+            [ToolCall.create("boom"), ToolCall.create("peer")],
+            session_id="s",
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+            active_resources=frozenset(),
+            commit=lambda events: asyncio.sleep(0),
+            check_writer=lambda: asyncio.sleep(0),
+        )
+    assert peer_cancelled
+
+
+@pytest.mark.asyncio
 async def test_default_compaction_prompt_compacts_out_of_the_box() -> None:
     assert LoopConfig(system_prompt="s").compaction_prompt.strip()
     outcome = await AgentLoop().run(

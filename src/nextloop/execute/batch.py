@@ -24,6 +24,7 @@ from ..contracts import (
     utc_now,
 )
 from ..events.approval import approval_requested_event, make_approval_request
+from .cleanup import wait_for_cleanup
 
 
 @dataclass(frozen=True)
@@ -200,12 +201,30 @@ class BatchExecutor:
                         stop_group.set()
                     return outcome, timing
 
-            group_results = await asyncio.gather(
-                *(
+            rolling = [
+                asyncio.create_task(
                     run_rolling(item, preemptible=offset >= self.max_parallel)
-                    for offset, item in enumerate(group)
                 )
-            )
+                for offset, item in enumerate(group)
+            ]
+            try:
+                group_results = await asyncio.gather(*rolling)
+            except BaseException:
+                for task in rolling:
+                    if not task.done():
+                        task.cancel()
+
+                async def drain(
+                    tasks: Sequence[
+                        asyncio.Task[
+                            tuple[ToolOutcome, ToolExecutionTiming | None]
+                        ]
+                    ] = rolling,
+                ) -> None:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+                await wait_for_cleanup(asyncio.create_task(drain()))
+                raise
             for item, (group_outcome, group_timing) in zip(
                 group, group_results, strict=True
             ):

@@ -41,6 +41,7 @@
 - **CE-1 (high)**: multi-Tool approval resume crashing after partial dispatch no longer deadlocks the Session (`run()` and `resume()` both rejected). Recovery closes dispatched calls as `UncertainHanging` and undispatched granted siblings as `Skipped`.
 - **CE-2 (high)**: shared resource locks are holder-tracked per `operation_id`; reconciling one holder no longer releases a resource still held by another uncertain operation.
 - **CE-3..CE-9**: `max_parallel_tools <= 0` fails at config construction instead of silently dropping Tool Results; SQLite tail duplicate `event_id` raises `InvariantViolation` matching Memory; `SessionExecution.append_locked` never rewinds `seq` on idempotent replay; `TraceProjector.seed()` ignores events at or below its watermark; post-Compaction capacity checks include in-flight inbox steers; Approval expiry is re-evaluated inside atomic checked-attach.
+- **Parallel batch orphan drain**: when one parallel Tool raises an unexpected runtime exception, `BatchExecutor` now cancels and drains in-flight sibling tasks before propagating, so background Tools never keep executing after the Turn aborts or during recovery.
 
 ## 1.1.0rc1 - 2026-11-13
 

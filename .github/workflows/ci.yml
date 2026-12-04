@@ -35,6 +35,7 @@ jobs:
       - run: .venv/bin/python examples/skills_demo.py
       - run: uv venv --python ${{ matrix.python-version }} .wheel-venv
       - run: uv pip install --python .wheel-venv/bin/python dist/*.whl
+      - run: echo "$PWD/.wheel-venv/bin" >> "$GITHUB_PATH"
       - run: PYTHONPATH=examples .wheel-venv/bin/nextloop check examples/harness.toml --json
       - run: PYTHONPATH=examples .wheel-venv/bin/nextloop tools list examples/harness.toml --json
       - run: PYTHONPATH=examples .wheel-venv/bin/nextloop tools call python_worker__echo '{"text":"wheel"}' examples/harness.toml --json
