@@ -125,6 +125,8 @@ Compatibility rules:
 
 Parameters are not written to the Event log and do not affect `CandidateRequest.canonical_bytes()` or context capacity estimation.
 
+Compaction replays the current System Prompt, Tool catalog, and Conversation verbatim and appends `loop.compaction_prompt` as the final user message, so the Provider can reuse its warm prefix cache for the replayed history. Leave `compaction_parameters` empty unless needed: inheriting the inference parameters keeps the Compaction request in the same provider cache bucket, whereas overriding fields that partition the prefix cache (such as `reasoning_effort` or `thinking`) can make the Compaction call miss cache and re-process the full history. On Anthropic routes, `AnthropicProvider` automatically marks `system` (which also caches Tool definitions) and the last three user-role messages with `cache_control: {"type": "ephemeral"}` breakpoints.
+
 ### Recommended defaults
 
 **nextloop injects no model parameters by default.** `default_parameters`, `LoopConfig.parameters`, `LoopConfig.compaction_parameters`, and `CandidateRequest.parameters` all default to empty `{}` for both `OpenAIProvider` and `AnthropicProvider`. Every parameter is sent only when you explicitly set it.

@@ -67,9 +67,15 @@ class AnthropicProvider(SSEProvider):
             "stream": True,
         }
         if system:
-            body["system"] = system
+            body["system"] = [
+                {
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
         if request.tools:
-            body["tools"] = [
+            tools: list[dict[str, Any]] = [
                 {
                     "name": tool.name,
                     "description": tool.description,
@@ -77,6 +83,9 @@ class AnthropicProvider(SSEProvider):
                 }
                 for tool in request.tools
             ]
+            if not system:
+                tools[-1]["cache_control"] = {"type": "ephemeral"}
+            body["tools"] = tools
         headers = {
             "x-api-key": self.api_key,
             "anthropic-version": self.anthropic_version,
@@ -358,7 +367,7 @@ class AnthropicProvider(SSEProvider):
     @staticmethod
     # bits:explain(BCS003): SSE state; split scatters state; keep protocol
     def _messages(messages: tuple[Message, ...]) -> list[dict[str, Any]]:
-        result = []
+        result: list[dict[str, Any]] = []
         for message in messages:
             # bits:allow(BCS007): Python has no brace blocks
             if message.role == "system":
@@ -404,6 +413,7 @@ class AnthropicProvider(SSEProvider):
                 )
             else:
                 result.append({"role": "user", "content": message.content})
+        _mark_user_cache_breakpoints(result)
         return result
 
     @staticmethod
@@ -415,3 +425,23 @@ class AnthropicProvider(SSEProvider):
             "max_tokens": FinishReason.LENGTH,
             "refusal": FinishReason.CONTENT_FILTER,
         }.get(value)
+
+
+def _mark_user_cache_breakpoints(messages: list[dict[str, Any]]) -> None:
+    user_indices = [
+        index
+        for index, message in enumerate(messages)
+        if message["role"] == "user"
+    ][-3:]
+    for index in user_indices:
+        content = messages[index]["content"]
+        if isinstance(content, str):
+            messages[index]["content"] = [
+                {
+                    "type": "text",
+                    "text": content,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        elif isinstance(content, list) and content:
+            content[-1]["cache_control"] = {"type": "ephemeral"}

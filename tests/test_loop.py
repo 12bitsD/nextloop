@@ -314,28 +314,45 @@ async def test_crash_after_tool_start_recovers_unknown_without_replay():
 
 
 @pytest.mark.asyncio
-async def test_compaction_runs_without_tools_then_proceeds():
+async def test_compaction_reuses_previous_step_request_prefix():
     provider = FakeProvider(
-        [ModelResponse(content="short summary"), ModelResponse(content="done")]
+        [
+            ModelResponse(
+                tool_calls=(call(),), finish_reason=FinishReason.TOOL_CALLS
+            ),
+            ModelResponse(content="short summary"),
+            ModelResponse(content="done"),
+        ]
     )
     store = InMemoryEventStore()
     outcome = await AgentLoop().run(
         context(
             store,
             provider,
-            registry(),
+            registry(read_handler=lambda arguments, ctx: Completed("y" * 8000)),
             FakeDelivery(),
-            initial_input="x" * 5000,
             config=config(
                 compaction_prompt="compact",
-                context_window=1000,
+                context_window=2000,
                 output_reserve=0,
+                parameters={"reasoning_effort": "high"},
             ),
         )
     )
     assert outcome.status == TurnStatus.SUCCEEDED
-    assert provider.requests[0].messages[0].content == "compact"
-    assert provider.requests[0].tools == ()
+    first, compact_request, resumed = provider.requests
+    assert len(first.tools) == 2
+    assert compact_request.messages[: len(first.messages)] == first.messages
+    assert compact_request.messages[-1] == Message(
+        role="user", content="compact"
+    )
+    assert compact_request.tools == first.tools == resumed.tools
+    assert (
+        compact_request.parameters
+        == first.parameters
+        == {"reasoning_effort": "high"}
+    )
+    assert resumed.messages[0] == first.messages[0]
     events = await store.load_recovery("s")
     assert any(event.event_type == EventType.COMPACTION for event in events)
 

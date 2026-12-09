@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0 - 2026-12-09
+
+### Changed
+
+- **Prefix-cache-aligned Compaction**: Compaction requests now replay the session's System Prompt, Tool catalog, and Conversation verbatim and append `loop.compaction_prompt` as a trailing user message instead of replacing the System Prompt and dropping Tools. `DEFAULT_COMPACTION_PROMPT` instructs the model to output only the summary without calling Tools, and `driver` continues to use only the returned summary text. Combined with `compaction_parameters` defaulting to `{}` (inheriting inference parameters), warm Provider prefix caches stay reusable across Compaction.
+- **Anthropic prompt caching**: `AnthropicProvider` now sends explicit `cache_control: {"type": "ephemeral"}` breakpoints on `system` (covering Tool definitions and System Prompt) and the last three user-role messages (or on the last Tool when `system` is empty), enabling Anthropic Prompt Caching instead of only reading cache usage fields.
+
+### Verified
+
+- 1,001 offline tests (1 shared-Store skip), property/mutation suites, and the zero-dependency formal model checker (10 historical-bug mutations killed).
+- The 10,505-Event parity benchmark, Turn and long-session benchmarks, ruff, format check, strict mypy, wheel/sdist builds, Twine, and clean wheel installation with stdio Worker CLI checks all passed.
+- Event Schema remains 1.1 and all 108 root exports are preserved.
+
 ## 1.2.0 - 2026-12-04
 
 ### Added

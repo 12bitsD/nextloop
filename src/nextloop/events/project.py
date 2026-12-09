@@ -396,13 +396,12 @@ def make_compaction_request(
         turn=request.turn,
         step=request.step,
         messages=(
-            Message(role="system", content=config.compaction_prompt),
-            *config.bootstrap_messages,
-            *request.messages[1 + len(config.bootstrap_messages) :],
+            *request.messages,
+            Message(role="user", content=config.compaction_prompt.strip()),
         ),
-        tools=(),
+        tools=request.tools,
         parameters=merge_parameters(
-            config.parameters, config.compaction_parameters
+            request.parameters, config.compaction_parameters
         ),
     )
 

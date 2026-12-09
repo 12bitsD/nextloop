@@ -1,6 +1,6 @@
 # Loop interface and ownership
 
-Status: **v1.2 implemented for 1.2.0**. Public contracts live in `src/nextloop/contracts.py`.
+Status: **v1.3 implemented for 1.3.0**. Public contracts live in `src/nextloop/contracts.py`.
 
 ## Integration and versions
 
@@ -69,6 +69,8 @@ Initial input and steer IDs must be non-empty. After success, the same initial I
 - Never store connection configuration in Trajectory, execute Tools, or hide a retry loop.
 
 **Migration note (1.2.0):** `LoopConfig` adds optional `parameters` and `compaction_parameters` mappings, and `CandidateRequest` adds an optional `parameters` mapping; all default to empty. `TurnOutcome` adds read-only `content`, `reason`, and `approval_id` fields, and `retry_operation` adds opt-in `continue_turn=False`. Existing constructors, `ModelProvider.complete` signatures, Event Schema 1.1, and all 101 original root exports are preserved; 7 additive DX exports (`tool`, `EventStoreWrapper`, `ToolRuntimeWrapper`, `FilteredToolRuntime`, `provider_from_callable`, `make_working_context_message`, `make_clear_working_context_message`) are registered in `tests/test_import_contract.py`.
+
+**Migration note (1.3.0):** Compaction requests now preserve the session's System Prompt, bootstrap messages, Conversation, and `CandidateRequest.tools`, and append `LoopConfig.compaction_prompt` as a trailing `user` message instead of replacing the System Prompt with an empty Tool catalog, so Provider prefix caches remain warm across Compaction. Custom `compaction_prompt` values act as the trailing summarization instruction, and custom `ModelProvider` implementations now receive the session's `tools` and inherited `parameters` on Compaction calls. `AnthropicProvider` adds explicit `cache_control: {"type": "ephemeral"}` breakpoints on `system` and the last three user-role messages (or the last Tool when `system` is empty). Public signatures, root exports (108), and Event Schema 1.1 are unchanged.
 
 ### 3. ToolRuntime
 

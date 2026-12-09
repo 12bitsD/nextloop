@@ -9,7 +9,7 @@ You do not need an API key. The example uses a scripted model, so it produces th
 nextloop requires Python 3.11 or later.
 
 ```bash
-python -m pip install nextloop==1.2.0
+python -m pip install nextloop==1.3.0
 ```
 
 ## 2. Create the example
@@ -126,7 +126,7 @@ nextloop records Tool calls and results in the EventStore. It also commits the f
 
 ```toml
 schema = "nextloop.harness/v1"
-min_nextloop = "1.2.0"
+min_nextloop = "1.3.0"
 
 [provider]
 protocol = "openai"

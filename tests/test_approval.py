@@ -394,7 +394,7 @@ async def test_approval_result_compaction_preserves_cross_turn_lineage():
     )
 
     assert resumed.status == "succeeded"
-    assert provider.requests[1].messages[0].content == "compact"
+    assert provider.requests[1].messages[-1].content == "compact"
     events = await store.load_recovery("s")
     compaction = approval_events(events, EventType.COMPACTION)[0]
     last_user_seq = max(

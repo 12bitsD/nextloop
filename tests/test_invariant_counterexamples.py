@@ -310,7 +310,7 @@ async def test_post_compaction_capacity_check_counts_inflight_steer():
     tools = ToolRegistry()
 
     async def respond(request, *, attempt, cancel):
-        if request.messages[0].content == "compact":
+        if request.messages[-1].content == "compact":
             accepted = await loop.steer("s", "z" * 400, input_id="steer-big")
             assert accepted
             return ModelResponse(content="short summary")

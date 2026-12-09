@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
-API_VERSION = "1.2.0"
+API_VERSION = "1.3.0"
 EVENT_SCHEMA_VERSION = "1.1"
 HARNESS_SCHEMA = "nextloop.harness/v1"
 STDIO_PROTOCOL_VERSION = "nextloop.stdio/v1"
@@ -619,8 +619,9 @@ class TurnStatus(StrEnum):
 
 
 DEFAULT_COMPACTION_PROMPT = (
-    "Summarize the conversation into a compact task state for continuation: "
-    "goal, constraints, decisions made, tool/resource state, and next steps."
+    "Summarize the conversation above into a compact task state for continuation: "
+    "goal, constraints, decisions made, tool/resource state, and next steps. "
+    "Output only the summary text; do not call any tools."
 )
 
 

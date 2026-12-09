@@ -82,14 +82,16 @@ def test_projection_preserves_prefix_and_folds_latest_working_context():
     config = LoopConfig(
         system_prompt="sys",
         bootstrap_messages=(Message(role="user", content="agents"),),
+        parameters={"reasoning_effort": "high"},
     )
+    tools = (ToolSpec("read", "Read a file", {"type": "object"}),)
     projection = project_events(
         [message_event("hello")],
         session_id="s",
         turn=1,
         step=1,
         config=config,
-        tools=(),
+        tools=tools,
     )
     assert [m.content for m in projection.request.messages] == [
         "sys",
@@ -111,10 +113,14 @@ def test_projection_preserves_prefix_and_folds_latest_working_context():
     assert folded[1].payload["message"]["content"] == "remember"
     assert valid_compaction("summary", projection)
     compaction_request = make_compaction_request(
-        projection, LoopConfig(system_prompt="sys", compaction_prompt="compact")
+        projection, replace(config, compaction_prompt="  compact  ")
     )
-    assert compaction_request.messages[0].content == "compact"
-    assert compaction_request.tools == ()
+    assert compaction_request.messages[:-1] == projection.request.messages
+    assert compaction_request.messages[-1] == Message(
+        role="user", content="compact"
+    )
+    assert compaction_request.tools == tools
+    assert compaction_request.parameters == {"reasoning_effort": "high"}
 
 
 def test_response_decision_table_and_correction_bound():
