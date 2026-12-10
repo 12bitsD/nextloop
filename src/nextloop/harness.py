@@ -21,6 +21,7 @@ from .adapters.observing import (
     query_history,
 )
 from .adapters.openai import OpenAIProvider
+from .adapters.openai_responses import OpenAIResponsesProvider
 from .adapters.sqlite import SQLiteEventStore
 from .contracts import (
     API_VERSION,
@@ -449,7 +450,8 @@ class Harness:
         if self._owned_provider is not None:
             return self._owned_provider
         config = self.spec.provider
-        if config.protocol not in ("openai", "anthropic"):
+        protocol = _normalize_provider_protocol(config.protocol)
+        if protocol not in ("openai", "openai-responses", "anthropic"):
             raise HarnessError(
                 f"Unsupported Provider protocol: {config.protocol}"
             )
@@ -460,9 +462,12 @@ class Harness:
                 f"{self.spec.source_path}: provider.api_key_env environment variable "
                 f"'{config.api_key_env}' is not set"
             )
-        provider_class = (
-            OpenAIProvider if config.protocol == "openai" else AnthropicProvider
-        )
+        provider_classes = {
+            "openai": OpenAIProvider,
+            "openai-responses": OpenAIResponsesProvider,
+            "anthropic": AnthropicProvider,
+        }
+        provider_class = provider_classes[protocol]
         self._owned_provider = provider_class(
             model_id=config.model_id,
             base_url=config.base_url,
@@ -557,8 +562,13 @@ def load_harness_spec(path: str | Path) -> HarnessSpec:
         default_parameters, source, "provider.default_parameters"
     )
     provider = ProviderConfig(
-        protocol=_choice(
-            provider_raw, "protocol", ("openai", "anthropic"), source
+        protocol=_normalize_provider_protocol(
+            _choice(
+                provider_raw,
+                "protocol",
+                ("openai", "openai-responses", "openai_responses", "anthropic"),
+                source,
+            )
         ),
         model_id=_string(provider_raw, "model_id", source, "provider"),
         base_url=_string(provider_raw, "base_url", source, "provider"),
@@ -907,6 +917,10 @@ def _string(
             "must be a nonempty string",
         )
     return value
+
+
+def _normalize_provider_protocol(value: str) -> str:
+    return "openai-responses" if value == "openai_responses" else value
 
 
 def _choice(

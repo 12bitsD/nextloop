@@ -4,6 +4,7 @@ from .adapters.functional import provider_from_callable
 from .adapters.memory import InMemoryEventStore
 from .adapters.observing import ObservingEventStore, StdoutExporter
 from .adapters.openai import OpenAIProvider
+from .adapters.openai_responses import OpenAIResponsesProvider
 from .adapters.outbox import SQLiteOutbox
 from .adapters.sqlite import SQLiteEventStore
 from .contracts import (
@@ -146,6 +147,7 @@ __all__ = [
     "NextloopError",
     "ObservingEventStore",
     "OpenAIProvider",
+    "OpenAIResponsesProvider",
     "PendingInput",
     "PayloadErasedError",
     "PreviewEvent",
