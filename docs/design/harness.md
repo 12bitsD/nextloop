@@ -11,7 +11,7 @@ schema = "nextloop.harness/v1"
 min_nextloop = "0.5.0rc1"
 
 [provider]
-protocol = "openai" # or anthropic
+protocol = "openai" # openai, openai-responses, or anthropic
 model_id = "kimi-k2.5"
 base_url = "https://api.moonshot.cn/v1"
 api_key_env = "KIMI_API_KEY"
@@ -120,6 +120,7 @@ Compatibility rules:
 
 - **Only runtime-owned keys are rejected locally.** `model`, `messages`, `stream`, `tools`, and `system` are managed by nextloop's execution engine; setting them in parameter dicts raises `HarnessError` when loading TOML, `ValueError` when constructing a Provider, or a non-retryable `ProviderError` when passed as a per-call override. All other keys and values are sent as-is.
 - **Invalid values fail at the Provider.** If a value or field is wrong (for example `temperature = -1` or an unsupported `top_k`), the server returns HTTP 400/422 and nextloop forwards that error directly without retrying.
+- **Chat Completions vs Responses API.** Use `protocol = "openai"` for `/chat/completions` gateways, and `protocol = "openai-responses"` (alias `openai_responses`) for models served through OpenAI's `/responses` endpoint. Both share the same parameter, retry, and preview semantics.
 - **No model-name blocklists.** `protocol = "openai"` covers OpenAI-compatible gateways (such as Kimi or vLLM) that may accept `top_k` or extra fields, so nextloop sends configured parameters as-is rather than guessing model capabilities locally.
 - **Provider or model rejection fails without retry.** When the server rejects a parameter with HTTP 400 or 422 (for example, strict OpenAI rejecting `top_k`, or a reasoning model rejecting `temperature`), the Provider raises a non-retryable `ProviderError` carrying the server's original error body, records an `assistant/attempt` error, and ends the Turn as `failed` with that message in `TurnOutcome.error`. Remove the parameter or override it with `None` to proceed. For newer OpenAI reasoning models that require `max_completion_tokens` instead of `max_tokens`, pass `{"max_tokens": None, "max_completion_tokens": 2048}`.
 
