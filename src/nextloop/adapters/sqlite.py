@@ -619,23 +619,48 @@ class SQLiteEventStore:
             return self._connection.execute(statement, parameters).fetchall()
 
     def _load_surface_locked(self, session_id: str) -> tuple[Event, ...]:
-        rows = self._read_rows_locked(
-            f"""
-            SELECT * FROM session_events
-            WHERE session_id = ?
-              AND seq >= COALESCE((
-                  SELECT MAX(seq) FROM session_events
-                  WHERE session_id = ? AND surface_op = 'epoch'
-              ), 1)
-              AND (
-                  surface_op != 'none'
-                  OR event_type IN ({SURFACE_LOG_INCLUDED_SQL})
-              )
-            ORDER BY seq
-            """,
-            (session_id, session_id),
+        epoch_rows = self._read_rows_locked(
+            "SELECT * FROM session_events "
+            "WHERE session_id = ? AND surface_op = 'epoch' "
+            "ORDER BY seq DESC LIMIT 1",
+            (session_id,),
         )
-        return tuple(self._event_from_row(row) for row in rows)
+        surface_filter = (
+            "(surface_op != 'none' "
+            f"OR event_type IN ({SURFACE_LOG_INCLUDED_SQL}))"
+        )
+        if not epoch_rows:
+            rows = self._read_rows_locked(
+                "SELECT * FROM session_events "
+                f"WHERE session_id = ? AND {surface_filter} ORDER BY seq",
+                (session_id,),
+            )
+            return tuple(self._event_from_row(row) for row in rows)
+        epoch_event = self._event_from_row(epoch_rows[0])
+        retained_from = epoch_event.payload.get("retained_from_seq")
+        retained: list[Event] = []
+        if isinstance(retained_from, int) and not isinstance(
+            retained_from, bool
+        ):
+            tail_rows = self._read_rows_locked(
+                "SELECT * FROM session_events "
+                "WHERE session_id = ? AND seq >= ? AND seq < ? "
+                f"AND surface_op != 'epoch' AND {surface_filter} "
+                "ORDER BY seq",
+                (session_id, retained_from, epoch_event.seq),
+            )
+            retained = [self._event_from_row(row) for row in tail_rows]
+        after_rows = self._read_rows_locked(
+            "SELECT * FROM session_events "
+            f"WHERE session_id = ? AND seq > ? AND {surface_filter} "
+            "ORDER BY seq",
+            (session_id, epoch_event.seq),
+        )
+        return (
+            epoch_event,
+            *retained,
+            *(self._event_from_row(row) for row in after_rows),
+        )
 
     @offload
     def load_surface(self, session_id: str) -> Sequence[Event]:

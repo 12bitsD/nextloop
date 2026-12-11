@@ -649,6 +649,18 @@ class LoopConfig:
     max_pending_inputs: int = 100
     parameters: Mapping[str, Any] = field(default_factory=dict)
     compaction_parameters: Mapping[str, Any] = field(default_factory=dict)
+    compaction_soft_ratio: float = 0.0
+    compaction_soft_min_tokens: int = 96_000
+    compaction_keep_recent_turns: int = 0
+    compaction_keep_recent_steps: int = 8
+    compaction_ledger_enabled: bool = False
+    compaction_graceful_fallback: bool = False
+    compaction_max_retained_bytes: int = 131_072
+    tool_result_fold_bytes: int = 0
+    tool_result_fold_keep_turns: int = 2
+    tool_result_fold_interval_turns: int = 4
+    tool_result_fold_keep_steps: int = 16
+    tool_result_fold_min_savings_bytes: int = 24_576
 
     def __post_init__(self) -> None:
         for name in ("system_prompt", "compaction_prompt"):
@@ -726,6 +738,47 @@ class LoopConfig:
             raise ValueError(
                 "loop.retry_backoff_seconds: must be a nonnegative number"
             )
+        if (
+            not isinstance(self.compaction_soft_ratio, (int, float))
+            or isinstance(self.compaction_soft_ratio, bool)
+            or not 0.0 <= self.compaction_soft_ratio <= 1.0
+        ):
+            raise ValueError(
+                "loop.compaction_soft_ratio: must be a number between 0 and 1"
+            )
+        for name in (
+            "compaction_soft_min_tokens",
+            "compaction_keep_recent_turns",
+            "compaction_max_retained_bytes",
+            "tool_result_fold_bytes",
+            "tool_result_fold_keep_turns",
+            "tool_result_fold_min_savings_bytes",
+        ):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+            ):
+                raise ValueError(f"loop.{name}: must be a nonnegative integer")
+        for name in (
+            "compaction_keep_recent_steps",
+            "tool_result_fold_interval_turns",
+            "tool_result_fold_keep_steps",
+        ):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value <= 0
+            ):
+                raise ValueError(f"loop.{name}: must be a positive integer")
+        for name in (
+            "compaction_ledger_enabled",
+            "compaction_graceful_fallback",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"loop.{name}: must be a boolean")
 
 
 @dataclass(frozen=True)
