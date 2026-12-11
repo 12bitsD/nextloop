@@ -141,17 +141,14 @@ async def test_soft_compaction_skips_small_head_hysteresis() -> None:
             FakeProvider([respond for _ in range(80)]),
             tools,
             FakeDelivery(),
-            config=config(
-                **{**cfg.__dict__, "compaction_prompt": "compact"}
-            ),
+            config=config(**{**cfg.__dict__, "compaction_prompt": "compact"}),
             initial_input="go",
         )
     )
     assert out.status == TurnStatus.SUCCEEDED
     assert len(compact_steps) >= 2
     gaps = [
-        b - a
-        for a, b in zip(compact_steps, compact_steps[1:], strict=False)
+        b - a for a, b in zip(compact_steps, compact_steps[1:], strict=False)
     ]
     assert all(gap >= 2 for gap in gaps), compact_steps
 
@@ -211,9 +208,7 @@ async def test_emergency_fallback_recovers_oversized_error_history() -> None:
     loop = AgentLoop()
     tools = ToolRegistry()
     spec = ToolSpec("read", "read", {"type": "object"})
-    tools.register(
-        spec, lambda a, c: Completed("X" * 11_000, is_error=True)
-    )
+    tools.register(spec, lambda a, c: Completed("X" * 11_000, is_error=True))
     cfg = config(
         context_window=16_000,
         output_reserve=500,

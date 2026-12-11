@@ -41,9 +41,7 @@ def test_soft_min_tokens_floor_protects_small_windows() -> None:
     )
     # 20k tokens > 60% of 32k (19.6k), but below the 70% floor (22.9k).
     assert soft_capacity_reason(20_000 * 4, small) is None
-    assert (
-        soft_capacity_reason(23_000 * 4, small) == "input_soft_threshold"
-    )
+    assert soft_capacity_reason(23_000 * 4, small) == "input_soft_threshold"
 
     large = config(
         context_window=970_000,
@@ -51,24 +49,18 @@ def test_soft_min_tokens_floor_protects_small_windows() -> None:
         compaction_soft_min_tokens=96_000,
     )
     assert soft_capacity_reason(570_000 * 4, large) is None
-    assert (
-        soft_capacity_reason(590_000 * 4, large) == "input_soft_threshold"
-    )
+    assert soft_capacity_reason(590_000 * 4, large) == "input_soft_threshold"
 
     no_floor = config(
         context_window=32_768,
         compaction_soft_ratio=0.60,
         compaction_soft_min_tokens=0,
     )
-    assert (
-        soft_capacity_reason(20_000 * 4, no_floor) == "input_soft_threshold"
-    )
+    assert soft_capacity_reason(20_000 * 4, no_floor) == "input_soft_threshold"
     assert LoopConfig(system_prompt="s").compaction_soft_min_tokens == 96_000
 
 
-def _build_turn_surface(
-    turns: int, result_size: int
-) -> list[Event]:
+def _build_turn_surface(turns: int, result_size: int) -> list[Event]:
     events: list[Event] = []
     seq = 1
     for turn in range(1, turns + 1):
@@ -256,9 +248,7 @@ async def test_partial_compaction_bounds_multi_turn_retained_tail(
     ):
         assert any(expected in c for c in contents)
     folded = [
-        m
-        for m in final_msgs
-        if m.content.startswith("[Folded tool result:")
+        m for m in final_msgs if m.content.startswith("[Folded tool result:")
     ]
     assert len(folded) == 2
     target_id = next(
@@ -387,8 +377,9 @@ def test_select_cut_still_pairs_when_planning_not_needed() -> None:
     assert cut == 6
 
 
-def test_plan_partial_compaction_advances_cut_when_tail_text_exceeds_cap(
-) -> None:
+def test_plan_partial_compaction_advances_cut_when_tail_text_exceeds_cap() -> (
+    None
+):
     from nextloop.events.project import plan_partial_compaction
 
     events: list[Event] = []

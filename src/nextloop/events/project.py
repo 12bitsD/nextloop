@@ -121,9 +121,8 @@ def tool_result_fold_watermarks(
         + 1
     )
     step_watermark = (
-        ((step - 1) // _FOLD_STEP_CHECKPOINT) * _FOLD_STEP_CHECKPOINT
-        - config.tool_result_fold_keep_steps // 2
-    )
+        (step - 1) // _FOLD_STEP_CHECKPOINT
+    ) * _FOLD_STEP_CHECKPOINT - config.tool_result_fold_keep_steps // 2
     return turn_watermark, step_watermark
 
 
@@ -1197,9 +1196,7 @@ def compaction_events(
         sourced = [e for e in head_events if e.surface_op != SurfaceOp.EPOCH]
     payload: dict[str, Any] = {
         "summary": summary.strip(),
-        "source_seqs": (
-            [[sourced[0].seq, sourced[-1].seq]] if sourced else []
-        ),
+        "source_seqs": ([[sourced[0].seq, sourced[-1].seq]] if sourced else []),
     }
     if retained_from_seq is not None:
         payload["retained_from_seq"] = retained_from_seq

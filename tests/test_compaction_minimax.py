@@ -180,9 +180,7 @@ async def seed_session(
     extra: list[NewEvent] = []
     a_err, r_err = tool_pair(seq, 2, 2, "traceback failed", is_error=True)
     a_huge, r_huge = tool_pair(seq + 2, 2, 3, "E" * 40_000, is_error=True)
-    a_app, r_app = tool_pair(
-        seq + 4, 2, 4, "A" * 9000, origin_kind="approval"
-    )
+    a_app, r_app = tool_pair(seq + 4, 2, 4, "A" * 9000, origin_kind="approval")
     for ev in (a_err, r_err, a_huge, r_huge, a_app, r_app):
         extra.append(
             NewEvent(
@@ -330,9 +328,7 @@ async def test_partial_compaction_parity_across_sqlite_reopen(
         output_reserve=1_000,
         tool_result_fold_bytes=50_000,
     )
-    tools = registry(
-        read_handler=lambda arguments, ctx: Completed("R" * 9000)
-    )
+    tools = registry(read_handler=lambda arguments, ctx: Completed("R" * 9000))
     loop = AgentLoop()
     for turn in range(1, 5):
         provider = FakeProvider(
@@ -494,9 +490,7 @@ async def test_ledger_survives_three_compactions_without_model_drift() -> None:
         output_reserve=1_000,
         tool_result_fold_bytes=100_000,
     )
-    tools = registry(
-        read_handler=lambda arguments, ctx: Completed("B" * 7000)
-    )
+    tools = registry(read_handler=lambda arguments, ctx: Completed("B" * 7000))
     loop = AgentLoop()
     compaction_prompts: list[str] = []
     responses = iter(
@@ -763,9 +757,7 @@ async def test_hard_still_over_capacity_folds_retained_tail(
             in request.messages[-1].content
         ):
             return ModelResponse(content="[Task summary]\nearly tiny steps")
-        if any(
-            "[Folded tool result:" in m.content for m in request.messages
-        ):
+        if any("[Folded tool result:" in m.content for m in request.messages):
             return ModelResponse(content="recovered via folding")
         return ModelResponse(
             tool_calls=(call(),), finish_reason=FinishReason.TOOL_CALLS
