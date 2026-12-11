@@ -25,6 +25,7 @@ from .contracts import (
     SurfaceOp,
     ToolCall,
     ToolEffect,
+    ToolSpec,
     TurnContext,
     TurnOutcome,
     TurnStatus,
@@ -40,12 +41,22 @@ from .events.codec import is_surface_event, is_uncertain_result, with_origin
 from .events.input import user_input_events
 from .events.outcome import BatchAction, reconciliation_event, settle_outcomes
 from .events.project import (
+    Projection,
     ProjectionState,
     compaction_events,
+    deterministic_compaction_events,
+    latest_ledger,
     latest_working_context,
     make_compaction_request,
     message_to_data,
+    parse_compaction_output,
+    plan_partial_compaction,
     project_events,
+    projected_messages_bytes,
+    select_compaction_cut,
+    soft_capacity_reason,
+    soft_min_head_bytes,
+    split_surface_at_cut,
     valid_compaction,
 )
 from .events.repair import active_resource_locks
@@ -195,17 +206,38 @@ class SessionExecution:
         if committed[-1].seq <= previous_seq:
             return
         fresh = [event for event in committed if event.seq > previous_seq]
+        old_surface = self.surface
+        reseed = False
         for event in fresh:
             if event.event_type == EventType.INPUT_ACCEPTED:
                 self.accepted_inputs[str(event.payload["input_id"])] = str(
                     event.payload.get("content", "")
                 )
             if event.surface_op == SurfaceOp.EPOCH:
-                self.surface = [event]
+                retained_from = event.payload.get("retained_from_seq")
+                if isinstance(retained_from, int) and not isinstance(
+                    retained_from, bool
+                ):
+                    self.surface = [
+                        event,
+                        *(
+                            e
+                            for e in old_surface
+                            if e.seq >= retained_from
+                            and e.surface_op != SurfaceOp.EPOCH
+                        ),
+                    ]
+                else:
+                    self.surface = [event]
+                old_surface = self.surface
+                reseed = True
             elif is_surface_event(event.event_type, event.surface_op):
                 self.surface.append(event)
         if self.projection is not None:
-            self.projection.feed(fresh)
+            if reseed:
+                self.projection.seed(self.surface)
+            else:
+                self.projection.feed(fresh)
         self.seq = committed[-1].seq
 
     async def has_steer(self) -> bool:
@@ -569,6 +601,13 @@ class _DeliveryCancelled(Exception):
     pass
 
 
+class _SteerRebuild:
+    pass
+
+
+_STEER_REBUILD = _SteerRebuild()
+
+
 class TurnFinalizer:
     def __init__(self, frame: ExecutionFrame) -> None:
         self.frame = frame
@@ -846,6 +885,174 @@ class TurnDriver:
             admit=self.execution.admit_tool_batch,
         )
 
+    def _project_with_inbox(self, catalog: Sequence[ToolSpec]) -> Projection:
+        execution = self.execution
+        inbox_messages = tuple(
+            Message(role="user", content=content)
+            for _, content in execution.actor.inbox
+        )
+        if execution.projection is not None:
+            return execution.projection.project(
+                turn=execution.turn,
+                step=execution.step,
+                extra_messages=inbox_messages,
+                tools=catalog,
+            )
+        return project_events(
+            execution.surface,
+            session_id=execution.session_id,
+            turn=execution.turn,
+            step=execution.step,
+            config=execution.context.config,
+            tools=catalog,
+            extra_messages=inbox_messages,
+        )
+
+    async def _compact_hard_fallback(self) -> Projection:
+        execution = self.execution
+        await execution.append(
+            deterministic_compaction_events(
+                tuple(execution.surface),
+                turn=execution.turn,
+                step=execution.step,
+                config=execution.context.config,
+            )
+        )
+        return self._project_with_inbox(execution.context.tools.catalog())
+
+    # bits:explain(BCS003): compaction flow; keeps capacity/lease ordering
+    async def _maybe_compact(
+        self, projection: Projection, catalog: Sequence[ToolSpec]
+    ) -> Projection | TurnOutcome | _SteerRebuild:
+        execution = self.execution
+        config = execution.context.config
+        hard_reason = projection.compaction_reason
+        surface = tuple(execution.surface)
+        cut_seq = select_compaction_cut(
+            surface,
+            current_turn=execution.turn,
+            keep_recent_turns=config.compaction_keep_recent_turns,
+            keep_recent_steps=config.compaction_keep_recent_steps,
+        )
+        if hard_reason is None:
+            soft_reason = soft_capacity_reason(
+                len(projection.request.canonical_bytes()), config
+            )
+            if soft_reason is None or cut_seq is None:
+                return projection
+        target = projection
+        retained_from_seq: int | None = None
+        fold_before_seq: int | None = None
+        fold_keep_steps: int | None = None
+        if cut_seq is not None:
+            cut_seq, fold_before_seq, fold_keep_steps = plan_partial_compaction(
+                surface,
+                cut_seq,
+                turn=execution.turn,
+                step=execution.step,
+                config=config,
+            )
+            head_events, tail_events = split_surface_at_cut(surface, cut_seq)
+            if tail_events:
+                retained_from_seq = tail_events[0].seq
+                target = project_events(
+                    head_events,
+                    session_id=execution.session_id,
+                    turn=execution.turn,
+                    step=execution.step,
+                    config=config,
+                    tools=catalog,
+                )
+                if hard_reason is None:
+                    head_bytes = projected_messages_bytes(
+                        target, len(config.bootstrap_messages)
+                    )
+                    if head_bytes < soft_min_head_bytes(config):
+                        return projection
+        prior_ledger = (
+            latest_ledger(surface) if config.compaction_ledger_enabled else None
+        )
+        compaction = await self.model.call(
+            make_compaction_request(target, config, prior_ledger=prior_ledger),
+            execution.cancel,
+            purpose="compaction",
+        )
+        if compaction.budget_reason is not None:
+            return await self.finalizer.budget_failure(
+                compaction.budget_reason, facts=compaction.events
+            )
+        if compaction.rebuild_for_steer:
+            await self.frame.end_step("steer", facts=compaction.events)
+            return _STEER_REBUILD
+        if compaction.cancelled or execution.cancel.is_set():
+            return await self.finalizer.finalize(
+                TurnStatus.CANCELLED,
+                "Cancelled during compaction",
+                facts=compaction.events,
+            )
+        raw_summary = compaction.response.content if compaction.response else ""
+        summary = raw_summary
+        ledger: str | None = None
+        if config.compaction_ledger_enabled:
+            summary, ledger = parse_compaction_output(
+                raw_summary, prior_ledger=prior_ledger
+            )
+        is_valid = not compaction.error and valid_compaction(
+            summary,
+            target,
+            bootstrap_count=len(config.bootstrap_messages),
+            ledger=ledger,
+        )
+        if not is_valid:
+            if not config.compaction_graceful_fallback:
+                error = str(
+                    compaction.error
+                    or "Compaction returned an empty or non-shrinking summary"
+                )
+                return await self.finalizer.finalize(
+                    TurnStatus.FAILED, error, facts=compaction.events
+                )
+            if hard_reason is None:
+                if compaction.events:
+                    await execution.append(compaction.events)
+                return projection
+            projection = await self._compact_hard_fallback()
+        else:
+            await execution.append(
+                [
+                    *compaction.events,
+                    *compaction_events(
+                        summary,
+                        surface,
+                        turn=execution.turn,
+                        step=execution.step,
+                        retained_from_seq=retained_from_seq,
+                        ledger=ledger,
+                        fold_before_seq=fold_before_seq,
+                        fold_keep_steps=fold_keep_steps,
+                    ),
+                ]
+            )
+            projection = self._project_with_inbox(catalog)
+        if (
+            projection.compaction_reason is not None
+            and config.compaction_graceful_fallback
+        ):
+            projection = await self._compact_hard_fallback()
+        if projection.compaction_reason is not None:
+            estimated_input = max(
+                1, (len(projection.request.canonical_bytes()) + 3) // 4
+            )
+            fits_output = (
+                estimated_input + config.output_reserve <= config.context_window
+            )
+            if not (config.compaction_graceful_fallback and fits_output):
+                return await self.finalizer.finalize(
+                    TurnStatus.FAILED,
+                    "Request still exceeds capacity after one compaction",
+                )
+        return projection
+
     # bits:explain(BCS003): turn state machine; split risks order; preserve I/O
     async def run(self) -> TurnOutcome:
         execution = self.execution
@@ -876,86 +1083,12 @@ class TurnDriver:
                         config=execution.context.config,
                         tools=catalog,
                     )
-                if projection.compaction_reason is not None:
-                    surface = tuple(execution.surface)
-                    compaction = await self.model.call(
-                        make_compaction_request(
-                            projection, execution.context.config
-                        ),
-                        execution.cancel,
-                        purpose="compaction",
-                    )
-                    if compaction.budget_reason is not None:
-                        return await self.finalizer.budget_failure(
-                            compaction.budget_reason, facts=compaction.events
-                        )
-                    if compaction.rebuild_for_steer:
-                        await self.frame.end_step(
-                            "steer", facts=compaction.events
-                        )
-                        continue
-                    if compaction.cancelled or execution.cancel.is_set():
-                        return await self.finalizer.finalize(
-                            TurnStatus.CANCELLED,
-                            "Cancelled during compaction",
-                            facts=compaction.events,
-                        )
-                    summary = (
-                        compaction.response.content
-                        if compaction.response
-                        else ""
-                    )
-                    if compaction.error or not valid_compaction(
-                        summary,
-                        projection,
-                        bootstrap_count=len(
-                            execution.context.config.bootstrap_messages
-                        ),
-                    ):
-                        error = str(
-                            compaction.error
-                            or "Compaction returned an empty or non-shrinking summary"
-                        )
-                        return await self.finalizer.finalize(
-                            TurnStatus.FAILED, error, facts=compaction.events
-                        )
-                    await execution.append(
-                        [
-                            *compaction.events,
-                            *compaction_events(
-                                summary,
-                                surface,
-                                turn=execution.turn,
-                                step=execution.step,
-                            ),
-                        ]
-                    )
-                    inbox_messages = tuple(
-                        Message(role="user", content=content)
-                        for _, content in execution.actor.inbox
-                    )
-                    if execution.projection is not None:
-                        projection = execution.projection.project(
-                            turn=execution.turn,
-                            step=execution.step,
-                            extra_messages=inbox_messages,
-                            tools=catalog,
-                        )
-                    else:
-                        projection = project_events(
-                            execution.surface,
-                            session_id=execution.session_id,
-                            turn=execution.turn,
-                            step=execution.step,
-                            config=execution.context.config,
-                            tools=catalog,
-                            extra_messages=inbox_messages,
-                        )
-                    if projection.compaction_reason is not None:
-                        return await self.finalizer.finalize(
-                            TurnStatus.FAILED,
-                            "Request still exceeds capacity after one compaction",
-                        )
+                compacted = await self._maybe_compact(projection, catalog)
+                if isinstance(compacted, TurnOutcome):
+                    return compacted
+                if isinstance(compacted, _SteerRebuild):
+                    continue
+                projection = compacted
 
                 result = await self.model.call(
                     projection.request, execution.cancel

@@ -105,6 +105,18 @@ _LOOP_FIELDS = {
     "max_pending_inputs",
     "parameters",
     "compaction_parameters",
+    "compaction_soft_ratio",
+    "compaction_soft_min_tokens",
+    "compaction_keep_recent_turns",
+    "compaction_keep_recent_steps",
+    "compaction_ledger_enabled",
+    "compaction_graceful_fallback",
+    "compaction_max_retained_bytes",
+    "tool_result_fold_bytes",
+    "tool_result_fold_keep_turns",
+    "tool_result_fold_interval_turns",
+    "tool_result_fold_keep_steps",
+    "tool_result_fold_min_savings_bytes",
 }
 _TOOL_FIELDS = {
     "driver",

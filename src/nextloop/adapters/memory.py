@@ -401,16 +401,37 @@ class InMemoryEventStore:
 
     def _surface_locked(self, session_id: str) -> tuple[Event, ...]:
         events = self._events[session_id]
-        epoch_seq = 1
-        for event in reversed(events):
-            if event.surface_op == SurfaceOp.EPOCH:
-                epoch_seq = event.seq
-                break
-        return tuple(
-            upcast_event(event)
-            for event in events
-            if event.seq >= epoch_seq
-            and is_surface_event(event.event_type, event.surface_op)
+        epoch_event = next(
+            (e for e in reversed(events) if e.surface_op == SurfaceOp.EPOCH),
+            None,
+        )
+        if epoch_event is None:
+            return tuple(
+                upcast_event(event)
+                for event in events
+                if is_surface_event(event.event_type, event.surface_op)
+            )
+        retained_from = epoch_event.payload.get("retained_from_seq")
+        retained: list[Event] = []
+        if isinstance(retained_from, int) and not isinstance(
+            retained_from, bool
+        ):
+            retained = [
+                upcast_event(event)
+                for event in events
+                if retained_from <= event.seq < epoch_event.seq
+                and event.surface_op != SurfaceOp.EPOCH
+                and is_surface_event(event.event_type, event.surface_op)
+            ]
+        return (
+            upcast_event(epoch_event),
+            *retained,
+            *(
+                upcast_event(event)
+                for event in events
+                if event.seq > epoch_event.seq
+                and is_surface_event(event.event_type, event.surface_op)
+            ),
         )
 
     async def load_recovery(self, session_id: str) -> Sequence[Event]:
