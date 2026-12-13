@@ -805,7 +805,7 @@ class ToolConfig:
     target: str | None = None
     command: tuple[str, ...] = ()
     url: str | None = None
-    headers: Mapping[str, str] = field(default_factory=dict)
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     artifact_dir: str | None = None
     namespace: str = ""
     start: str = "lazy"

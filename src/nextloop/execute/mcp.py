@@ -5,6 +5,7 @@ import base64
 import binascii
 import contextlib
 import json
+import os
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -40,6 +41,8 @@ MCP_MAX_CATALOG_PAGES = 100
 MCP_MAX_CATALOG_TOOLS = 1000
 MCP_MAX_CATALOG_BYTES = 4 * 1024 * 1024
 MCP_CATALOG_TIMEOUT_SECONDS = 30.0
+MCP_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+_MAX_IMAGE_BASE64_CHARS = ((MCP_MAX_IMAGE_BYTES + 2) // 3) * 4 + 4
 
 
 class McpStdioRuntime(StdioTransport):
@@ -304,12 +307,23 @@ def _render_image_block(
     data = block.get("data")
     if artifact_dir is None or not isinstance(data, str):
         return placeholder
+    oversized = f"[image omitted: exceeds 16MB limit (mime={mime})]"
+    if len(data) > _MAX_IMAGE_BASE64_CHARS:
+        return oversized
     try:
         raw = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        return placeholder
+    if len(raw) > MCP_MAX_IMAGE_BYTES:
+        return oversized
+    try:
         ext = _IMAGE_EXTENSIONS.get(mime.lower(), ".bin")
         artifact_dir.mkdir(parents=True, exist_ok=True)
         target = artifact_dir / f"mcp_{uuid.uuid4().hex[:12]}{ext}"
-        target.write_bytes(raw)
-    except (binascii.Error, ValueError, OSError):
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+        os.chmod(target, 0o600)
+    except OSError:
         return placeholder
     return f"[image saved to {target}]"

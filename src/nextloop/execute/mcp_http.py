@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from ..contracts import ToolConfig
+from ..contracts import API_VERSION, ToolConfig
 from .mcp import (
     SUPPORTED_MCP_PROTOCOL_VERSIONS,
     McpStdioRuntime,
@@ -75,6 +75,20 @@ def decode_http_response(
     return message
 
 
+class _McpHttpStatusError(StdioProtocolError):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"MCP HTTP server returned status {status_code}")
+        self.status_code = status_code
+
+
+def _is_recoverable_http_error(exc: Exception) -> bool:
+    if isinstance(exc, ConnectionError):
+        return True
+    return isinstance(exc, _McpHttpStatusError) and (
+        exc.status_code == 404 or exc.status_code >= 500
+    )
+
+
 class McpHttpRuntime(McpStdioRuntime):
     """Streamable HTTP MCP client sharing the stdio MCP protocol codec."""
 
@@ -99,6 +113,7 @@ class McpHttpRuntime(McpStdioRuntime):
         self._http = http_client
         self._owns_http = http_client is None
         self._http_timeout = config.timeout_seconds or 30.0
+        self._reconnecting = False
 
     def _protocol_version(self) -> str:
         return self._negotiated_version
@@ -150,9 +165,7 @@ class McpHttpRuntime(McpStdioRuntime):
         if session_id:
             self._session_id = session_id
         if response.status_code >= 400:
-            raise StdioProtocolError(
-                f"MCP HTTP server returned status {response.status_code}"
-            )
+            raise _McpHttpStatusError(response.status_code)
         return response
 
     async def _request_message(
@@ -165,15 +178,24 @@ class McpHttpRuntime(McpStdioRuntime):
         resolved_id = (
             request_id if request_id is not None else self._reserve_request_id()
         )
-        response = await self._post(
-            {
-                "jsonrpc": "2.0",
-                "id": resolved_id,
-                "method": method,
-                "params": dict(params),
-            },
-            request_timeout or self._http_timeout,
-        )
+        payload = {
+            "jsonrpc": "2.0",
+            "id": resolved_id,
+            "method": method,
+            "params": dict(params),
+        }
+        timeout = request_timeout or self._http_timeout
+        try:
+            response = await self._post(payload, timeout)
+        except (ConnectionError, _McpHttpStatusError) as exc:
+            if (
+                method == "initialize"
+                or self._reconnecting
+                or not _is_recoverable_http_error(exc)
+            ):
+                raise
+            await self._reconnect()
+            response = await self._post(payload, timeout)
         if response.status_code == 204 or not response.content:
             raise StdioProtocolError("MCP HTTP response body is empty")
         return decode_http_response(response, resolved_id)
@@ -183,8 +205,47 @@ class McpHttpRuntime(McpStdioRuntime):
     ) -> None:
         await self._post(message, max(send_timeout, 1.0))
 
+    async def _handshake(self) -> None:
+        await self._shutdown()
+        await self._spawn()
+        response = await self._request(
+            "initialize",
+            {
+                "protocolVersion": self._protocol_version(),
+                "capabilities": {},
+                "clientInfo": {"name": "nextloop", "version": API_VERSION},
+            },
+            request_timeout=10.0,
+        )
+        self._accept_protocol_version(response)
+        capabilities = response.get("capabilities")
+        if not isinstance(capabilities, Mapping) or not isinstance(
+            capabilities.get("tools"), dict
+        ):
+            raise StdioProtocolError("MCP server does not support Tools")
+        await self._send(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        )
+        self._specs = await self._load_catalog()
+        self._initialized = True
+
+    async def _reconnect(self) -> None:
+        self._reconnecting = True
+        self._session_id = None
+        self._initialized = False
+        try:
+            await self._handshake()
+        except Exception:
+            self._broken = True
+            await self._shutdown()
+            raise
+        finally:
+            self._reconnecting = False
+
     async def _teardown_after_cancel(self) -> None:
-        self._broken = True
+        self._session_id = None
+        self._initialized = False
+        await self._shutdown()
 
     async def _shutdown(self) -> None:
         if self._owns_http and self._http is not None:
