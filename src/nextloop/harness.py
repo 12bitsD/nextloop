@@ -728,9 +728,7 @@ def _tool_config(
         isinstance(k, str) and isinstance(v, str)
         for k, v in headers_raw.items()
     ):
-        _fail(
-            source, f"{prefix}.headers", "must be a table of string headers"
-        )
+        _fail(source, f"{prefix}.headers", "must be a table of string headers")
     if driver == "python" and command_raw:
         _fail(
             source,

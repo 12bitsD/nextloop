@@ -339,7 +339,11 @@ async def test_mcp_http_oversized_image_is_omitted_without_disk_write(
         else:
             result = {
                 "content": [
-                    {"type": "image", "data": oversized, "mimeType": "image/png"}
+                    {
+                        "type": "image",
+                        "data": oversized,
+                        "mimeType": "image/png",
+                    }
                 ]
             }
         return httpx.Response(
@@ -419,7 +423,9 @@ async def test_mcp_http_reconnects_and_retries_after_transient_failure(
         state["calls"] += 1
         if state["calls"] == 1:
             if failure_kind == "timeout":
-                raise httpx.ReadTimeout("transient network timeout", request=request)
+                raise httpx.ReadTimeout(
+                    "transient network timeout", request=request
+                )
             return httpx.Response(int(failure_kind))
         return httpx.Response(
             200,
