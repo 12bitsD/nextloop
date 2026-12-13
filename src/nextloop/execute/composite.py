@@ -20,6 +20,7 @@ from ..contracts import (
 )
 from .cleanup import wait_for_cleanup
 from .mcp import McpStdioRuntime
+from .mcp_http import McpHttpRuntime
 from .stdio import StdioDriver
 from .tools import ToolRegistry, validate_calls
 
@@ -79,6 +80,9 @@ class CompositeToolRuntime:
                     McpStdioRuntime(config, sensitive_env=sensitive_env)
                 )
                 stdio_origins.append(f"MCP server {' '.join(config.command)}")
+            elif config.driver == "mcp_http":
+                stdio.append(McpHttpRuntime(config))
+                stdio_origins.append(f"MCP HTTP server {config.url}")
             else:
                 raise HarnessError(f"Unsupported Tool driver: {config.driver}")
         return cls(
@@ -252,5 +256,7 @@ def load_python_tools(target: str) -> ToolRegistry:
 
 def _stdio_configs(configs: Sequence[ToolConfig]) -> tuple[ToolConfig, ...]:
     return tuple(
-        config for config in configs if config.driver in ("stdio", "mcp")
+        config
+        for config in configs
+        if config.driver in ("stdio", "mcp", "mcp_http")
     )

@@ -83,6 +83,13 @@ class StdioTransport:
         self._spec_map_tuple = tuple(specs)
         self._spec_map = {spec.name: spec for spec in self._spec_map_tuple}
 
+    def _transport_ready(self) -> bool:
+        return (
+            not self._broken
+            and self._process is not None
+            and self._process.returncode is None
+        )
+
     @property
     def pid(self) -> int | None:
         return self._process.pid if self._process is not None else None
@@ -186,11 +193,7 @@ class StdioTransport:
         spec = self._spec_map.get(call.name)
         if remote_name is None or spec is None:
             return self._unknown_tool(call)
-        if (
-            self._broken
-            or self._process is None
-            or self._process.returncode is not None
-        ):
+        if not self._transport_ready():
             return self._hanging(
                 call.name,
                 spec.uncertain_resources,
@@ -311,19 +314,22 @@ class StdioTransport:
                 await self._cancel_request(request_id, remote_name)
             await asyncio.sleep(self.config.cancel_grace_seconds)
         finally:
-            process = self._process
-            if process is not None and process.returncode is None:
-                process.terminate()
-                try:
-                    await asyncio.wait_for(
-                        process.wait(), timeout=self.config.cancel_grace_seconds
-                    )
-                except TimeoutError:
-                    process.kill()
-                    await process.wait()
-            self._broken = True
-            if self._reader is not None:
-                await asyncio.gather(self._reader, return_exceptions=True)
+            await self._teardown_after_cancel()
+
+    async def _teardown_after_cancel(self) -> None:
+        process = self._process
+        if process is not None and process.returncode is None:
+            process.terminate()
+            try:
+                await asyncio.wait_for(
+                    process.wait(), timeout=self.config.cancel_grace_seconds
+                )
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+        self._broken = True
+        if self._reader is not None:
+            await asyncio.gather(self._reader, return_exceptions=True)
 
     @staticmethod
     def _hanging(

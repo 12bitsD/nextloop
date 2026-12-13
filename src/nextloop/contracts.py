@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
-API_VERSION = "1.3.1"
+API_VERSION = "1.3.2"
 EVENT_SCHEMA_VERSION = "1.1"
 HARNESS_SCHEMA = "nextloop.harness/v1"
 STDIO_PROTOCOL_VERSION = "nextloop.stdio/v1"
@@ -804,6 +804,9 @@ class ToolConfig:
     driver: str
     target: str | None = None
     command: tuple[str, ...] = ()
+    url: str | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)
+    artifact_dir: str | None = None
     namespace: str = ""
     start: str = "lazy"
     resources: tuple[str, ...] = ()

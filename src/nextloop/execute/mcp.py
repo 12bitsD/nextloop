@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import json
 import time
+import uuid
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import jsonschema
@@ -23,6 +27,15 @@ from .cleanup import wait_for_cleanup
 from .stdio_transport import StdioProtocolError, StdioTransport
 
 MCP_PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_MCP_PROTOCOL_VERSIONS = frozenset(
+    {"2024-11-05", "2025-03-26", MCP_PROTOCOL_VERSION}
+)
+_IMAGE_EXTENSIONS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 MCP_MAX_CATALOG_PAGES = 100
 MCP_MAX_CATALOG_TOOLS = 1000
 MCP_MAX_CATALOG_BYTES = 4 * 1024 * 1024
@@ -31,7 +44,11 @@ MCP_CATALOG_TIMEOUT_SECONDS = 30.0
 
 class McpStdioRuntime(StdioTransport):
     def __init__(
-        self, config: ToolConfig, *, sensitive_env: Sequence[str] = ()
+        self,
+        config: ToolConfig,
+        *,
+        sensitive_env: Sequence[str] = (),
+        artifact_dir: str | Path | None = None,
     ) -> None:
         if config.driver != "mcp" or not config.command:
             raise ValueError(
@@ -39,6 +56,19 @@ class McpStdioRuntime(StdioTransport):
             )
         super().__init__(config, sensitive_env=sensitive_env)
         self._initialized = False
+        self._artifact_dir = _resolve_artifact_dir(config, artifact_dir)
+
+    def _protocol_version(self) -> str:
+        return MCP_PROTOCOL_VERSION
+
+    def _accept_protocol_version(self, response: Mapping[str, Any]) -> None:
+        if response.get("protocolVersion") != self._protocol_version():
+            raise StdioProtocolError(
+                "MCP server returned an unsupported protocol version"
+            )
+
+    async def _shutdown(self) -> None:
+        await self._terminate()
 
     async def start(self) -> None:
         async with self._start_lock:
@@ -49,7 +79,7 @@ class McpStdioRuntime(StdioTransport):
                 response = await self._request(
                     "initialize",
                     {
-                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "protocolVersion": self._protocol_version(),
                         "capabilities": {},
                         "clientInfo": {
                             "name": "nextloop",
@@ -58,10 +88,7 @@ class McpStdioRuntime(StdioTransport):
                     },
                     request_timeout=10.0,
                 )
-                if response.get("protocolVersion") != MCP_PROTOCOL_VERSION:
-                    raise StdioProtocolError(
-                        "MCP server returned an unsupported protocol version"
-                    )
+                self._accept_protocol_version(response)
                 capabilities = response.get("capabilities")
                 if not isinstance(capabilities, Mapping) or not isinstance(
                     capabilities.get("tools"), dict
@@ -75,7 +102,7 @@ class McpStdioRuntime(StdioTransport):
                 self._specs = await self._load_catalog()
                 self._initialized = True
             except BaseException:
-                await wait_for_cleanup(asyncio.create_task(self._terminate()))
+                await wait_for_cleanup(asyncio.create_task(self._shutdown()))
                 raise
 
     # bits:explain(BCS003): turn state machine; split risks order; preserve I/O
@@ -228,26 +255,61 @@ class McpStdioRuntime(StdioTransport):
             finally:
                 await self._terminate()
 
-    @staticmethod
-    def _outcome(response: Mapping[str, Any]) -> ToolOutcome:
+    def _outcome(self, response: Mapping[str, Any]) -> ToolOutcome:
         content = response.get("content", [])
         if not isinstance(content, list):
             return Completed(
                 "MCP Tool result content must be an array", is_error=True
             )
-        text = []
+        text: list[str] = []
         for block in content:
-            if not isinstance(block, dict) or block.get("type") != "text":
+            if not isinstance(block, dict):
                 return Completed(
                     "Unsupported MCP Tool content block", is_error=True
                 )
-            if not isinstance(block.get("text"), str):
+            kind = block.get("type")
+            if kind == "text":
+                if not isinstance(block.get("text"), str):
+                    return Completed(
+                        "Invalid MCP text content block", is_error=True
+                    )
+                text.append(block["text"])
+            elif kind == "image":
+                text.append(_render_image_block(block, self._artifact_dir))
+            else:
                 return Completed(
-                    "Invalid MCP text content block", is_error=True
+                    "Unsupported MCP Tool content block", is_error=True
                 )
-            text.append(block["text"])
         return Completed(
             "".join(text),
             is_error=bool(response.get("isError", False)),
             structured=response.get("structuredContent"),
         )
+
+
+def _resolve_artifact_dir(
+    config: ToolConfig, override: str | Path | None
+) -> Path | None:
+    raw = override if override is not None else config.artifact_dir
+    if raw is None or not str(raw).strip():
+        return None
+    return Path(raw).expanduser()
+
+
+def _render_image_block(
+    block: Mapping[str, Any], artifact_dir: Path | None
+) -> str:
+    mime = str(block.get("mimeType") or "application/octet-stream")
+    placeholder = f"[image content omitted: mime={mime}]"
+    data = block.get("data")
+    if artifact_dir is None or not isinstance(data, str):
+        return placeholder
+    try:
+        raw = base64.b64decode(data, validate=True)
+        ext = _IMAGE_EXTENSIONS.get(mime.lower(), ".bin")
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        target = artifact_dir / f"mcp_{uuid.uuid4().hex[:12]}{ext}"
+        target.write_bytes(raw)
+    except (binascii.Error, ValueError, OSError):
+        return placeholder
+    return f"[image saved to {target}]"

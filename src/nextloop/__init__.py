@@ -95,6 +95,7 @@ from .events.trace import TraceProjector, project_traces
 from .execute.base import FilteredToolRuntime, ToolRuntimeWrapper
 from .execute.composite import CompositeToolRuntime
 from .execute.mcp import McpStdioRuntime
+from .execute.mcp_http import McpHttpRuntime
 from .execute.result_read import with_result_reads
 from .execute.stdio import StdioDriver, StdioProtocolError
 from .execute.tools import ToolContext, ToolRegistry, tool
@@ -134,6 +135,7 @@ __all__ = [
     "InMemoryEventStore",
     "InvariantViolation",
     "LoopConfig",
+    "McpHttpRuntime",
     "McpStdioRuntime",
     "MemoryDeliveryOwner",
     "Message",

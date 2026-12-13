@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.2 - 2026-12-13
+
+### Added
+
+- **Streamable HTTP MCP (`McpHttpRuntime`)**: `ToolConfig` and `[[tools]]` now accept `driver = "mcp_http"` with `url`, optional `headers`, and optional `artifact_dir` (`command` remains optional for backwards compatibility). `McpHttpRuntime` speaks JSON-RPC 2.0 over HTTP POST (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `notifications/cancelled`), decodes both plain JSON and `text/event-stream` (`data:`) responses by request `id`, negotiates MCP protocol versions (`2025-03-26` / `2025-06-18` / `2024-11-05`), and forwards `Mcp-Session-Id` across requests.
+- **MCP image content blocks**: `McpStdioRuntime` and `McpHttpRuntime` decode `{"type": "image"}` blocks from base64 into `artifact_dir` and append `[image saved to <path>]` to `Completed.content`, or return `[image content omitted: mime=...]` when no artifact directory is configured (never crashing on malformed payloads).
+
+### Migration notes
+
+- `API_VERSION` is now `"1.3.2"`; Event Schema remains `1.1`.
+- MCP Tool results containing `image` blocks now succeed instead of returning an `Unsupported MCP Tool content block` error. Unsupported block types (such as `audio`) still return `is_error=True`.
+- `McpHttpRuntime` is exported from `nextloop`.
+
+
 ## 1.3.0 - 2026-12-09
 
 ### Changed
