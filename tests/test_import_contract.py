@@ -118,6 +118,7 @@ ADDED_ROOT_EXPORTS = frozenset(
     {
         "EventStoreWrapper",
         "FilteredToolRuntime",
+        "McpHttpRuntime",
         "ToolRuntimeWrapper",
         "make_clear_working_context_message",
         "make_working_context_message",

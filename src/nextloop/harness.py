@@ -122,6 +122,9 @@ _TOOL_FIELDS = {
     "driver",
     "target",
     "command",
+    "url",
+    "headers",
+    "artifact_dir",
     "namespace",
     "start",
     "effect",
@@ -695,7 +698,9 @@ def _tool_config(
 ) -> ToolConfig:
     prefix = f"tools[{index}]"
     _fields(raw, _TOOL_FIELDS, prefix, source)
-    driver = _choice(raw, "driver", ("python", "stdio", "mcp"), source, prefix)
+    driver = _choice(
+        raw, "driver", ("python", "stdio", "mcp", "mcp_http"), source, prefix
+    )
     target = raw.get("target")
     command_raw = raw.get("command", [])
     if target is not None and not isinstance(target, str):
@@ -712,6 +717,18 @@ def _tool_config(
         _fail(
             source, f"{prefix}.command", f"is required for the {driver} driver"
         )
+    url = raw.get("url")
+    headers_raw = raw.get("headers", {})
+    artifact_dir = _optional_string(raw, "artifact_dir", source, prefix)
+    if url is not None and not isinstance(url, str):
+        _fail(source, f"{prefix}.url", "must be a string")
+    if driver == "mcp_http" and not (isinstance(url, str) and url.strip()):
+        _fail(source, f"{prefix}.url", "is required for the mcp_http driver")
+    if not isinstance(headers_raw, Mapping) or not all(
+        isinstance(k, str) and isinstance(v, str)
+        for k, v in headers_raw.items()
+    ):
+        _fail(source, f"{prefix}.headers", "must be a table of string headers")
     if driver == "python" and command_raw:
         _fail(
             source,
@@ -757,6 +774,9 @@ def _tool_config(
         timeout_seconds=float(timeout) if timeout is not None else None,
         cancel_grace_seconds=grace,
         effect=effect,
+        url=url.strip() if isinstance(url, str) and url.strip() else None,
+        headers=dict(headers_raw),
+        artifact_dir=artifact_dir,
     )
 
 

@@ -47,6 +47,11 @@ async def main():
             "inputSchema": {"type": "object"},
         },
         {
+            "name": "image",
+            "description": "Image",
+            "inputSchema": {"type": "object"},
+        },
+        {
             "name": "unsupported",
             "description": "Unsupported",
             "inputSchema": {"type": "object"},
@@ -92,10 +97,16 @@ async def main():
                 continue
             elif name == "crash":
                 os._exit(17)
-            elif name == "unsupported":
+            elif name == "image":
                 response["result"] = {
                     "content": [
                         {"type": "image", "data": "xx", "mimeType": "image/png"}
+                    ]
+                }
+            elif name == "unsupported":
+                response["result"] = {
+                    "content": [
+                        {"type": "audio", "data": "xx", "mimeType": "audio/wav"}
                     ]
                 }
             else:
@@ -143,6 +154,7 @@ async def test_mcp_paginated_catalog_call_and_result_mapping(server):
         "echo",
         "wait",
         "crash",
+        "image",
         "unsupported",
     }
 
@@ -151,6 +163,9 @@ async def test_mcp_paginated_catalog_call_and_result_mapping(server):
     assert outcome.content == "hello"
     assert outcome.structured == {"echo": "hello"}
 
+    image = await call(runtime, "image", {})
+    assert isinstance(image, Completed) and not image.is_error
+    assert "[image content omitted: mime=image/png]" in image.content
     unsupported = await call(runtime, "unsupported", {})
     assert isinstance(unsupported, Completed) and unsupported.is_error
     protocol_error = await call(runtime, "missing", {})
