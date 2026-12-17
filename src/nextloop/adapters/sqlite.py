@@ -6,6 +6,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..contracts import (
@@ -33,6 +34,15 @@ from .capabilities import HistoryCheck
 
 _SUMMARY_CACHE_LIMIT = 64
 _SYNCHRONOUS_MODES = ("FULL", "NORMAL")
+
+
+@dataclass
+class _CachedSummary:
+    """Cached summary plus event identities used to detect external rewrites."""
+
+    summary: SessionSummary
+    first_event_id: str = ""
+    last_event_id: str = ""
 
 
 class SQLiteEventStore:
@@ -64,7 +74,7 @@ class SQLiteEventStore:
         self._owner_id = owner_id
         self.lease_seconds = lease_seconds if owner_id is not None else None
         self._clock = clock
-        self._summary_cache: OrderedDict[str, SessionSummary] = OrderedDict()
+        self._summary_cache: OrderedDict[str, _CachedSummary] = OrderedDict()
         with self._lock, self._connection:
             self._connection.execute("PRAGMA busy_timeout=5000")
             self._enable_wal(self._connection)
@@ -357,7 +367,7 @@ class SQLiteEventStore:
         ).fetchone()
         last_seq = int(tail["last_seq"])
         last_turn = int(tail["last_turn"])
-        summary_state: tuple[SessionSummary, bool] | None = None
+        summary_state: tuple[SessionSummary, _CachedSummary, bool] | None = None
         if initial_events:
             summary_state = self._summary_locked(session_id)
         for offset, draft in enumerate(initial_events):
@@ -385,7 +395,8 @@ class SQLiteEventStore:
                 ),
             )
         if initial_events and summary_state is not None:
-            summary, dirty = summary_state
+            summary, entry, dirty = summary_state
+            was_empty = summary.last_seq == 0
             occurred_at = utc_now()
             committed = [
                 self._event_from_draft(
@@ -397,81 +408,169 @@ class SQLiteEventStore:
                 )
                 for offset, draft in enumerate(initial_events)
             ]
-            if summary.feed(committed) or dirty:
+            changed = summary.feed(committed)
+            if committed:
+                if was_empty:
+                    entry.first_event_id = committed[0].event_id
+                entry.last_event_id = committed[-1].event_id
+            if changed or dirty:
                 self._save_summary_locked(session_id, summary)
             last_seq += len(initial_events)
             last_turn = initial_events[-1].turn
         return epoch, last_seq, last_turn, history
 
+    def invalidate_summary_cache(self, session_id: str | None = None) -> None:
+        """Drop cached summaries (one session, or all) so the next read reloads."""
+        with self._lock:
+            if session_id is None:
+                self._summary_cache.clear()
+            else:
+                self._summary_cache.pop(session_id, None)
+
     def _load_summary_locked(self, session_id: str) -> SessionSummary:
-        summary, _ = self._summary_locked(session_id)
+        summary, _, _ = self._summary_locked(session_id)
         return summary
 
-    def _summary_locked(self, session_id: str) -> tuple[SessionSummary, bool]:
-        """Cached summary with self-healing catch-up; returns (summary, dirty).
+    def _max_seq_locked(self, session_id: str) -> int:
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS last_seq "
+            "FROM session_events WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row["last_seq"]) if row is not None else 0
 
-        ``dirty`` is True when the summary was rebuilt from the event log or
-        catch-up folded events that changed substantive state, so the caller
-        knows ``session_meta.summary_json`` must be rewritten.
-        """
-        summary = self._summary_cache.get(session_id)
-        rebuilt = False
-        if summary is not None:
-            self._summary_cache.move_to_end(session_id)
-        else:
-            summary, rebuilt = self._persisted_summary_locked(session_id)
-        caught_up = self._catch_up_summary_locked(session_id, summary)
-        self._remember_summary_locked(session_id, summary)
-        return summary, rebuilt or caught_up
+    def _event_id_at_locked(self, session_id: str, seq: int) -> str | None:
+        row = self._connection.execute(
+            "SELECT event_id FROM session_events "
+            "WHERE session_id = ? AND seq = ?",
+            (session_id, seq),
+        ).fetchone()
+        return None if row is None else str(row["event_id"])
 
-    def _persisted_summary_locked(
+    def _summary_locked(
         self, session_id: str
-    ) -> tuple[SessionSummary, bool]:
+    ) -> tuple[SessionSummary, _CachedSummary, bool]:
+        """Cached summary with per-session validation and self-healing catch-up.
+
+        Returns ``(summary, entry, dirty)``. Every cache hit is checked
+        against the log (``MAX(seq)`` plus the first/tail ``event_id``
+        anchors) so external truncation/rewinds and cross-connection deletes
+        invalidate the entry instead of serving stale state. ``dirty`` is
+        True when the summary was rebuilt or caught up with substantive
+        changes, so callers know ``session_meta.summary_json`` must be
+        rewritten.
+        """
+        max_seq = self._max_seq_locked(session_id)
+        cached = self._summary_cache.get(session_id)
+        dirty = False
+        if cached is not None and self._cache_valid_locked(
+            session_id, cached, max_seq
+        ):
+            self._summary_cache.move_to_end(session_id)
+            entry = cached
+        else:
+            self._summary_cache.pop(session_id, None)
+            entry, rebuilt = self._load_summary_entry_locked(
+                session_id, max_seq
+            )
+            dirty = rebuilt
+        if self._catch_up_summary_locked(session_id, entry):
+            dirty = True
+        self._remember_summary_locked(session_id, entry)
+        return entry.summary, entry, dirty
+
+    def _cache_valid_locked(
+        self, session_id: str, entry: _CachedSummary, max_seq: int
+    ) -> bool:
+        summary = entry.summary
+        if max_seq < summary.last_seq:
+            return False
+        if summary.last_seq == 0:
+            return max_seq == 0 and not entry.last_event_id
+        tail_id = self._event_id_at_locked(session_id, summary.last_seq)
+        if tail_id is None or tail_id != entry.last_event_id:
+            return False
+        if entry.first_event_id:
+            first_id = self._event_id_at_locked(session_id, 1)
+            if first_id is None or first_id != entry.first_event_id:
+                return False
+        return True
+
+    def _load_summary_entry_locked(
+        self, session_id: str, max_seq: int
+    ) -> tuple[_CachedSummary, bool]:
+        if max_seq == 0:
+            summary = SessionSummary(session_id)
+            return _CachedSummary(summary), False
         if self._has_meta_table_locked():
             row = self._connection.execute(
                 "SELECT summary_json FROM session_meta WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if row is not None:
+                persisted: SessionSummary | None
                 try:
                     data = json.loads(row["summary_json"])
-                    return SessionSummary.from_dict(session_id, data), False
+                    persisted = SessionSummary.from_dict(session_id, data)
                 except (TypeError, ValueError, KeyError):
                     # Corrupt or legacy summary_json: rebuild from the log.
-                    pass
+                    persisted = None
+                if persisted is not None and persisted.last_seq <= max_seq:
+                    entry = self._entry_for_summary_locked(
+                        session_id, persisted
+                    )
+                    if entry is not None:
+                        return entry, False
         rows = self._connection.execute(
             "SELECT * FROM session_events WHERE session_id = ? ORDER BY seq",
             (session_id,),
         ).fetchall()
-        return (
-            SessionSummary.from_events(
-                session_id, [self._event_from_row(r) for r in rows]
-            ),
-            True,
+        summary = SessionSummary.from_events(
+            session_id, [self._event_from_row(r) for r in rows]
+        )
+        entry = _CachedSummary(
+            summary,
+            first_event_id=str(rows[0]["event_id"]) if rows else "",
+            last_event_id=str(rows[-1]["event_id"]) if rows else "",
+        )
+        return entry, True
+
+    def _entry_for_summary_locked(
+        self, session_id: str, summary: SessionSummary
+    ) -> _CachedSummary | None:
+        if summary.last_seq == 0:
+            return _CachedSummary(summary)
+        first_id = self._event_id_at_locked(session_id, 1)
+        tail_id = self._event_id_at_locked(session_id, summary.last_seq)
+        if first_id is None or tail_id is None:
+            return None
+        return _CachedSummary(
+            summary,
+            first_event_id=first_id,
+            last_event_id=tail_id,
         )
 
     def _catch_up_summary_locked(
-        self, session_id: str, summary: SessionSummary
+        self, session_id: str, entry: _CachedSummary
     ) -> bool:
-        row = self._connection.execute(
-            "SELECT COALESCE(MAX(seq), 0) AS last_seq "
-            "FROM session_events WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
-        max_seq = int(row["last_seq"]) if row is not None else 0
-        if max_seq <= summary.last_seq:
-            return False
+        summary = entry.summary
         rows = self._connection.execute(
             "SELECT * FROM session_events "
             "WHERE session_id = ? AND seq > ? ORDER BY seq",
             (session_id, summary.last_seq),
         ).fetchall()
-        return summary.feed([self._event_from_row(r) for r in rows])
+        if not rows:
+            return False
+        if summary.last_seq == 0:
+            entry.first_event_id = str(rows[0]["event_id"])
+        changed = summary.feed([self._event_from_row(r) for r in rows])
+        entry.last_event_id = str(rows[-1]["event_id"])
+        return changed
 
     def _remember_summary_locked(
-        self, session_id: str, summary: SessionSummary
+        self, session_id: str, entry: _CachedSummary
     ) -> None:
-        self._summary_cache[session_id] = summary
+        self._summary_cache[session_id] = entry
         self._summary_cache.move_to_end(session_id)
         while len(self._summary_cache) > _SUMMARY_CACHE_LIMIT:
             self._summary_cache.popitem(last=False)
@@ -638,7 +737,8 @@ class SQLiteEventStore:
                     raise InvariantViolation(
                         "Event ID reused with different content"
                     )
-                summary, dirty = self._summary_locked(session_id)
+                summary, entry, dirty = self._summary_locked(session_id)
+                was_empty = summary.last_seq == 0
                 committed = []
                 rows: list[tuple[object, ...]] = []
                 occurred_at = utc_now()
@@ -678,7 +778,12 @@ class SQLiteEventStore:
                     """,
                     rows,
                 )
-                if summary.feed(committed) or dirty:
+                changed = summary.feed(committed)
+                if committed:
+                    if was_empty:
+                        entry.first_event_id = committed[0].event_id
+                    entry.last_event_id = committed[-1].event_id
+                if changed or dirty:
                     self._save_summary_locked(session_id, summary)
                 return committed
 
@@ -746,8 +851,8 @@ class SQLiteEventStore:
         self, session_id: str
     ) -> tuple[SessionSummary, tuple[Event, ...]] | None:
         with self._lock:
-            summary = self._load_summary_locked(session_id)
             self._ensure_active_locked(session_id)
+            summary = self._load_summary_locked(session_id)
             if summary.open_turns:
                 return None
             return summary.copy(), self._load_surface_locked(session_id)

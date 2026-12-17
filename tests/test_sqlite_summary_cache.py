@@ -9,6 +9,7 @@ import pytest
 
 from nextloop.adapters.sqlite import SQLiteEventStore
 from nextloop.contracts import (
+    Event,
     EventType,
     NewEvent,
     SessionDeletedError,
@@ -99,6 +100,22 @@ def _turn_end(turn: int, final_message_id: str | None = None) -> NewEvent:
     return NewEvent(EventType.TURN_END, turn=turn, step=1, payload=payload)
 
 
+def _event(draft: NewEvent, seq: int) -> Event:
+    return Event(
+        session_id="s",
+        seq=seq,
+        turn=draft.turn,
+        step=draft.step,
+        attempt=draft.attempt,
+        writer_epoch=1,
+        event_id=f"e{seq}",
+        event_type=draft.event_type,
+        surface_op=draft.surface_op,
+        payload=dict(draft.payload),
+        occurred_at="2026-01-01T00:00:00+00:00",
+    )
+
+
 async def _complete_turn(
     store: SQLiteEventStore, session_id: str, epoch: int, seq: int, turn: int
 ) -> int:
@@ -155,24 +172,6 @@ async def test_summary_feed_reports_only_substantive_state_changes():
     assert summary.open_turns == set()
     # A batch whose only effect is seq/turn advancement changes nothing.
     assert summary.feed([_event(_neutral_drafts(2)[0], 9)]) is False
-
-
-def _event(draft: NewEvent, seq: int):
-    from nextloop.contracts import Event
-
-    return Event(
-        session_id="s",
-        seq=seq,
-        turn=draft.turn,
-        step=draft.step,
-        attempt=draft.attempt,
-        writer_epoch=1,
-        event_id=f"e{seq}",
-        event_type=draft.event_type,
-        surface_op=draft.surface_op,
-        payload=dict(draft.payload),
-        occurred_at="2026-01-01T00:00:00+00:00",
-    )
 
 
 @pytest.mark.asyncio
@@ -377,3 +376,366 @@ async def test_sqlite_synchronous_option(tmp_path):
 
     with pytest.raises(ValueError):
         SQLiteEventStore(str(tmp_path / "bad.db"), synchronous="OFF")
+
+
+def _external_rewrite(path: str, session_id: str, events) -> None:
+    """Simulate Nika's rewind: replace history and refresh summary_json."""
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "DELETE FROM session_events WHERE session_id = ?", (session_id,)
+        )
+        for event in events:
+            conn.execute(
+                "INSERT INTO session_events("
+                "session_id, seq, turn, step, attempt, writer_epoch, "
+                "event_id, event_type, surface_op, payload_json, "
+                "occurred_at, schema_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    event.seq,
+                    event.turn,
+                    event.step,
+                    event.attempt,
+                    event.writer_epoch,
+                    event.event_id,
+                    event.event_type.value,
+                    event.surface_op.value,
+                    json.dumps(event.payload),
+                    event.occurred_at,
+                    event.schema_version,
+                ),
+            )
+        summary = SessionSummary.from_events(session_id, list(events))
+        conn.execute(
+            "INSERT INTO session_meta(session_id, summary_json) VALUES (?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE "
+            "SET summary_json = excluded.summary_json",
+            (session_id, json.dumps(summary.to_dict())),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_hot_store_sees_external_rewind_truncation(tmp_path):
+    path = str(tmp_path / "events.sqlite3")
+    store = SQLiteEventStore(path)
+    try:
+        attached = await store.attach_session_writer(
+            "s", input_id="in-1", content="hello"
+        )
+        assert attached is not None
+        await _complete_turn(
+            store, "s", attached.epoch, attached.last_seq, turn=1
+        )
+        second = await store.attach_session_writer(
+            "s", input_id="in-2", content="next"
+        )
+        assert second is not None
+        await _complete_turn(store, "s", second.epoch, second.last_seq, turn=2)
+        third = await store.attach_session_writer(
+            "s", input_id="in-3", content="third"
+        )
+        assert third is not None
+        await store.append(
+            "s", third.epoch, third.last_seq + 1, _neutral_drafts(turn=3)
+        )
+        events = await store.load_recovery("s")
+        assert store._summary_cache  # hot cache populated
+        # Another connection rewinds to the end of turn 1 (Nika rewind_ops).
+        cutoff = next(
+            ev.seq
+            for ev in events
+            if ev.event_type == EventType.TURN_END and ev.turn == 1
+        )
+        _external_rewrite(path, "s", events[:cutoff])
+        truncated = SessionSummary.from_events("s", events[:cutoff])
+        state = await store.load_session_state("s")
+        assert state is not None
+        assert state[0].to_dict() == truncated.to_dict()
+        assert state[0].open_turns == set()
+        # Attaching after the rewind continues from the truncated fold.
+        reattached = await store.attach_session_writer(
+            "s", input_id="in-after", content="after rewind"
+        )
+        assert reattached is not None
+        assert reattached.last_turn == truncated.last_turn + 1
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_hot_store_sees_rewind_then_new_events_same_max_seq(tmp_path):
+    path = str(tmp_path / "events.sqlite3")
+    store = SQLiteEventStore(path)
+    try:
+        attached = await store.attach_session_writer(
+            "s", input_id="in-1", content="hello"
+        )
+        assert attached is not None
+        await _complete_turn(
+            store, "s", attached.epoch, attached.last_seq, turn=1
+        )
+        second = await store.attach_session_writer(
+            "s", input_id="in-2", content="next"
+        )
+        assert second is not None
+        max_seq = await _complete_turn(
+            store, "s", second.epoch, second.last_seq, turn=2
+        )
+        events = list(await store.load_recovery("s"))
+        # Truncate to turn 1 and append different events up to the same
+        # max_seq from an external connection, refreshing summary_json.
+        cutoff = next(
+            ev.seq
+            for ev in events
+            if ev.event_type == EventType.TURN_END and ev.turn == 1
+        )
+        keep = events[:cutoff]
+        rewritten = list(keep)
+        tail_count = max_seq - cutoff
+        for offset in range(1, tail_count + 1):
+            rewritten.append(
+                Event(
+                    session_id="s",
+                    seq=cutoff + offset,
+                    turn=2,
+                    step=0,
+                    attempt=0,
+                    writer_epoch=1,
+                    event_id=f"external-{offset}",
+                    event_type=(
+                        EventType.INPUT_ACCEPTED
+                        if offset == 1
+                        else EventType.TURN_START
+                    ),
+                    surface_op=SurfaceOp.NONE,
+                    payload=(
+                        {"input_id": "in-ext", "content": "external"}
+                        if offset == 1
+                        else {}
+                    ),
+                    occurred_at="2026-01-01T00:00:00+00:00",
+                )
+            )
+        _external_rewrite(path, "s", rewritten)
+        expected = SessionSummary.from_events("s", rewritten)
+        assert expected.last_seq == max_seq
+        assert expected.open_turns == {2}
+        # Hot cache has the same last_seq but a different tail event_id.
+        attach = await store.attach_session_writer(
+            "s", input_id="in-3", content="x"
+        )
+        # Turn 2 is open in the rewritten history -> attach returns None.
+        assert attach is None
+        await store.append(
+            "s",
+            second.epoch,
+            max_seq + 1,
+            [_turn_end(2, "fm-ext")],
+        )
+        state = await store.load_session_state("s")
+        assert state is not None
+        expected_after = SessionSummary.from_events(
+            "s", await store.load_recovery("s")
+        )
+        assert state[0].to_dict() == expected_after.to_dict()
+        assert "in-ext" in state[0].accepted_inputs
+        assert "in-2" not in state[0].accepted_inputs
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_cross_store_delete_and_reuse_invalidates_cache(tmp_path):
+    path = str(tmp_path / "events.sqlite3")
+    store_a = SQLiteEventStore(path)
+    store_b = SQLiteEventStore(path)
+    try:
+        attached = await store_a.attach_session_writer(
+            "s", input_id="in-1", content="hello"
+        )
+        assert attached is not None
+        await _complete_turn(
+            store_a, "s", attached.epoch, attached.last_seq, turn=1
+        )
+        state = await store_a.load_session_state("s")
+        assert state is not None and state[0].accepted_inputs
+
+        # Store B attaches the next turn; store A's hot cache is now behind.
+        second = await store_b.attach_session_writer(
+            "s", input_id="in-2", content="two"
+        )
+        assert second is not None
+        await _complete_turn(
+            store_b, "s", second.epoch, second.last_seq, turn=2
+        )
+        third = await store_a.attach_session_writer(
+            "s", input_id="in-3", content="three"
+        )
+        assert third is not None
+        assert third.last_turn == 3
+        await _complete_turn(store_a, "s", third.epoch, third.last_seq, turn=3)
+        full = SessionSummary.from_events("s", await store_a.load_recovery("s"))
+        for store in (store_a, store_b):
+            loaded = await store.load_session_state("s")
+            assert loaded is not None
+            assert loaded[0].to_dict() == full.to_dict()
+
+        # Store B deletes the session; A must not serve the old cached summary.
+        await store_b.delete_session("s")
+        with pytest.raises(SessionDeletedError):
+            await store_a.load_session_state("s")
+        with pytest.raises(SessionDeletedError):
+            await store_a.attach_session_writer(
+                "s", input_id="in-4", content="four"
+            )
+        # A purge drops the tombstone and the id is reused from scratch.
+        _sql(
+            path, "DELETE FROM session_tombstones WHERE session_id = ?", ("s",)
+        )
+        fresh = await store_a.attach_session_writer(
+            "s", input_id="in-new", content="fresh"
+        )
+        assert fresh is not None
+        assert fresh.last_turn == 1
+        assert fresh.summary is not None
+        assert fresh.summary.last_seq == 0
+        assert fresh.summary.accepted_inputs == {}
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+@pytest.mark.asyncio
+async def test_summary_meta_ahead_of_log_is_rebuilt(tmp_path):
+    path = str(tmp_path / "events.sqlite3")
+    store = SQLiteEventStore(path)
+    attached = await store.attach_session_writer(
+        "s", input_id="in-1", content="hello"
+    )
+    assert attached is not None
+    await _complete_turn(store, "s", attached.epoch, attached.last_seq, turn=1)
+    events = await store.load_recovery("s")
+    expected = SessionSummary.from_events("s", events).to_dict()
+    # Persist a summary that claims more progress than the event log has.
+    ahead = SessionSummary.from_events("s", events)
+    ahead.last_seq = events[-1].seq + 5
+    ahead.open_turns.add(9)
+    _sql(
+        path,
+        "UPDATE session_meta SET summary_json = ? WHERE session_id = ?",
+        (json.dumps(ahead.to_dict()), "s"),
+    )
+    store.close()
+
+    fresh = SQLiteEventStore(path)
+    try:
+        state = await fresh.load_session_state("s")
+        assert state is not None
+        assert state[0].to_dict() == expected
+    finally:
+        fresh.close()
+
+
+def test_summary_feed_flags_approval_lock_and_delivery_changes():
+    summary = SessionSummary("s")
+    lock = NewEvent(
+        EventType.TOOL_RESULT,
+        turn=1,
+        step=1,
+        payload={
+            "call_id": "c1",
+            "operation_id": "op-1",
+            "outcome": {"kind": "uncertain_hanging", "resource_locks": ["r1"]},
+        },
+    )
+    assert summary.feed([_event(lock, 1)]) is True
+    assert summary.resource_locks() == frozenset({"r1"})
+    assert summary.feed([_event(lock, 2)]) is False
+    second_lock = NewEvent(
+        EventType.TOOL_RESULT,
+        turn=1,
+        step=2,
+        payload={
+            "call_id": "c2",
+            "operation_id": "op-2",
+            "outcome": {"kind": "uncertain_hanging", "resource_locks": ["r1"]},
+        },
+    )
+    assert summary.feed([_event(second_lock, 3)]) is True
+    release = NewEvent(
+        EventType.TOOL_RESULT,
+        turn=1,
+        step=3,
+        payload={
+            "call_id": "c1",
+            "operation_id": "op-1",
+            "outcome": {"kind": "completed", "release_resources": ["r1"]},
+        },
+    )
+    assert summary.feed([_event(release, 4)]) is True
+    # Releasing an already-released holder changes nothing, even though the
+    # resource lock is still held by another operation.
+    assert summary.feed([_event(release, 5)]) is False
+    assert summary.resource_locks() == frozenset({"r1"})
+
+    approval = NewEvent(
+        EventType.APPROVAL_REQUESTED,
+        turn=1,
+        step=3,
+        payload={
+            "approval_id": "ap-1",
+            "origin_turn": 1,
+            "origin_step": 3,
+            "items": [
+                {
+                    "operation_id": "op-2",
+                    "call_id": "c2",
+                    "name": "danger",
+                    "arguments": "{}",
+                    "policy_version": "1",
+                }
+            ],
+        },
+    )
+    assert summary.feed([_event(approval, 6)]) is True
+    assert summary.approval is not None
+    assert summary.feed([_event(approval, 7)]) is False
+    completed = NewEvent(
+        EventType.TOOL_RESULT,
+        turn=1,
+        step=4,
+        payload={"call_id": "c2", "operation_id": "op-2", "outcome": {}},
+    )
+    assert summary.feed([_event(completed, 8)]) is True
+    assert summary.approval is None
+
+    final = NewEvent(
+        EventType.FINAL_MESSAGE,
+        turn=1,
+        step=5,
+        surface_op=SurfaceOp.APPEND,
+        payload={"final_message_id": "fm-1", "content": "done"},
+    )
+    assert summary.feed([_event(final, 9)]) is True
+    assert summary.feed([_event(final, 10)]) is False
+    unknown = NewEvent(
+        EventType.DELIVERY_UNKNOWN,
+        turn=1,
+        step=5,
+        payload={"final_message_id": "fm-1", "error": "timeout"},
+    )
+    assert summary.feed([_event(unknown, 11)]) is True
+    assert summary.feed([_event(unknown, 12)]) is False
+    committed = NewEvent(
+        EventType.DELIVERY_COMMITTED,
+        turn=1,
+        step=5,
+        payload={"final_message_id": "fm-1"},
+    )
+    assert summary.feed([_event(committed, 13)]) is True
+    assert summary.feed([_event(committed, 14)]) is False

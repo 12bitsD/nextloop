@@ -237,7 +237,7 @@ class SessionSummary:
         elif kind == "completed":
             for resource in outcome.get("release_resources", ()):
                 existing = self.lock_holders.get(str(resource))
-                if existing is None:
+                if existing is None or holder not in existing:
                     continue
                 existing.discard(holder)
                 changed = True
