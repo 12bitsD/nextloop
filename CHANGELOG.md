@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.3 - 2026-12-17
+
+### Changed
+
+- **Incremental `SessionSummary` cache in `SQLiteEventStore`**: the store keeps a bounded in-memory LRU of at most 64 `SessionSummary` objects and folds new batches into the cached summary instead of re-reading and re-serializing `session_meta.summary_json` on every commit. `SessionSummary.feed(events)` now returns whether substantive summary state changed (advancing `last_seq`/`last_turn` alone does not count).
+- **No more full-summary rewrites for summary-neutral events**: `STEP_START`, `ASSISTANT_MESSAGE`, `TOOL_CALL`, `TOOL_RESULT` (without lock/approval effects), `STEP_END`, and `COMPACTION` advance the cached `last_seq`/`last_turn` in memory without rewriting `session_meta.summary_json`. Summary-changing events (`INPUT_ACCEPTED`, `TURN_START`, `TURN_END`, `FINAL_MESSAGE`, approval/lock/delivery events, `USER_MESSAGE` pending changes) still write back in the same transaction, so external readers such as Nika's direct `session_meta.summary_json` `open_turns` query keep working.
+- **Self-healing catch-up**: `_load_summary_locked` compares the cached or persisted `last_seq` against `SELECT MAX(seq)` and feeds the tail events; a missing, corrupt, or reverted `session_meta.summary_json` is rebuilt from the event log, so a new connection, restart, or out-of-band writer always converges to the same `SessionSummary.from_events` fold.
+- **Independent summary snapshots**: `SessionAttach.summary` and `load_session_state()` return a copy of the cached summary so later commits never mutate a snapshot handed to callers.
+- Cache entries are dropped on `delete_session` and `close`.
+- Optional `SQLiteEventStore(..., synchronous="FULL" | "NORMAL")` constructor argument (default `"FULL"`, unchanged). `"NORMAL"` skips the extra WAL fsync per commit for callers that opt into WAL crash-durability without power-loss tail guarantees; other values raise `ValueError`.
+
+### Migration notes
+
+- `API_VERSION` is now `"1.3.3"`; Event Schema remains `1.1`.
+- `SessionSummary.feed()` now returns `bool` instead of `None`; existing callers that ignore the return value are unaffected.
+- `session_meta.summary_json` may lag behind `session_events` when only summary-neutral events were appended; readers must treat it as a cache of the fold (the store's catch-up path and `SessionSummary.from_events` always agree).
+
 ## 1.3.2 - 2026-12-13
 
 ### Added

@@ -4,6 +4,7 @@ import json
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -30,6 +31,9 @@ from ._sqlite import (
 )
 from .capabilities import HistoryCheck
 
+_SUMMARY_CACHE_LIMIT = 64
+_SYNCHRONOUS_MODES = ("FULL", "NORMAL")
+
 
 class SQLiteEventStore:
     def __init__(
@@ -39,11 +43,17 @@ class SQLiteEventStore:
         owner_id: str | None = None,
         lease_seconds: float = 5.0,
         clock: Callable[[], float] = time.time,
+        synchronous: str = "FULL",
     ) -> None:
         if owner_id is not None and not owner_id.strip():
             raise ValueError("owner_id must be non-empty")
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
+        sync_mode = synchronous.strip().upper()
+        if sync_mode not in _SYNCHRONOUS_MODES:
+            raise ValueError(
+                "synchronous must be one of: " + ", ".join(_SYNCHRONOUS_MODES)
+            )
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(
@@ -54,10 +64,11 @@ class SQLiteEventStore:
         self._owner_id = owner_id
         self.lease_seconds = lease_seconds if owner_id is not None else None
         self._clock = clock
+        self._summary_cache: OrderedDict[str, SessionSummary] = OrderedDict()
         with self._lock, self._connection:
             self._connection.execute("PRAGMA busy_timeout=5000")
             self._enable_wal(self._connection)
-            self._connection.execute("PRAGMA synchronous=FULL")
+            self._connection.execute(f"PRAGMA synchronous={sync_mode}")
             self._connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS session_writers (
@@ -111,6 +122,7 @@ class SQLiteEventStore:
 
     def close(self) -> None:
         with self._lock:
+            self._summary_cache.clear()
             self._connection.close()
 
     @offload
@@ -156,6 +168,7 @@ class SQLiteEventStore:
     @offload
     def delete_session(self, session_id: str) -> None:
         with self._lock:
+            self._summary_cache.pop(session_id, None)
             self._connection.execute("PRAGMA secure_delete=ON")
             with write_transaction(self._connection):
                 self._connection.execute(
@@ -237,6 +250,9 @@ class SQLiteEventStore:
                 NewEvent(EventType.TURN_START, turn=turn, step=0),
             )
             init_seq = summary.last_seq + 1
+            # The cached summary is fed in place below; hand the caller an
+            # independent snapshot of the pre-attach state.
+            snapshot = summary.copy()
             epoch, last_seq, last_turn, _ = self._attach_writer_locked(
                 session_id, force=False, initial_events=drafts
             )
@@ -247,7 +263,7 @@ class SQLiteEventStore:
                 epoch=epoch,
                 last_seq=last_seq,
                 last_turn=last_turn,
-                summary=summary,
+                summary=snapshot,
                 surface=self._load_surface_locked(session_id),
                 initial_committed=tuple(
                     self._event_from_draft(
@@ -341,6 +357,9 @@ class SQLiteEventStore:
         ).fetchone()
         last_seq = int(tail["last_seq"])
         last_turn = int(tail["last_turn"])
+        summary_state: tuple[SessionSummary, bool] | None = None
+        if initial_events:
+            summary_state = self._summary_locked(session_id)
         for offset, draft in enumerate(initial_events):
             self._connection.execute(
                 """
@@ -365,42 +384,97 @@ class SQLiteEventStore:
                     EVENT_SCHEMA_VERSION,
                 ),
             )
-        if initial_events:
-            summary = self._load_summary_locked(session_id)
-            summary.feed(
-                [
-                    self._event_from_draft(
-                        session_id,
-                        last_seq + offset + 1,
-                        epoch,
-                        draft,
-                        utc_now(),
-                    )
-                    for offset, draft in enumerate(initial_events)
-                ]
-            )
-            self._save_summary_locked(session_id, summary)
+        if initial_events and summary_state is not None:
+            summary, dirty = summary_state
+            occurred_at = utc_now()
+            committed = [
+                self._event_from_draft(
+                    session_id,
+                    last_seq + offset + 1,
+                    epoch,
+                    draft,
+                    occurred_at,
+                )
+                for offset, draft in enumerate(initial_events)
+            ]
+            if summary.feed(committed) or dirty:
+                self._save_summary_locked(session_id, summary)
             last_seq += len(initial_events)
             last_turn = initial_events[-1].turn
         return epoch, last_seq, last_turn, history
 
     def _load_summary_locked(self, session_id: str) -> SessionSummary:
+        summary, _ = self._summary_locked(session_id)
+        return summary
+
+    def _summary_locked(self, session_id: str) -> tuple[SessionSummary, bool]:
+        """Cached summary with self-healing catch-up; returns (summary, dirty).
+
+        ``dirty`` is True when the summary was rebuilt from the event log or
+        catch-up folded events that changed substantive state, so the caller
+        knows ``session_meta.summary_json`` must be rewritten.
+        """
+        summary = self._summary_cache.get(session_id)
+        rebuilt = False
+        if summary is not None:
+            self._summary_cache.move_to_end(session_id)
+        else:
+            summary, rebuilt = self._persisted_summary_locked(session_id)
+        caught_up = self._catch_up_summary_locked(session_id, summary)
+        self._remember_summary_locked(session_id, summary)
+        return summary, rebuilt or caught_up
+
+    def _persisted_summary_locked(
+        self, session_id: str
+    ) -> tuple[SessionSummary, bool]:
         if self._has_meta_table_locked():
             row = self._connection.execute(
                 "SELECT summary_json FROM session_meta WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if row is not None:
-                return SessionSummary.from_dict(
-                    session_id, json.loads(row["summary_json"])
-                )
+                try:
+                    data = json.loads(row["summary_json"])
+                    return SessionSummary.from_dict(session_id, data), False
+                except (TypeError, ValueError, KeyError):
+                    # Corrupt or legacy summary_json: rebuild from the log.
+                    pass
         rows = self._connection.execute(
             "SELECT * FROM session_events WHERE session_id = ? ORDER BY seq",
             (session_id,),
         ).fetchall()
-        return SessionSummary.from_events(
-            session_id, [self._event_from_row(r) for r in rows]
+        return (
+            SessionSummary.from_events(
+                session_id, [self._event_from_row(r) for r in rows]
+            ),
+            True,
         )
+
+    def _catch_up_summary_locked(
+        self, session_id: str, summary: SessionSummary
+    ) -> bool:
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS last_seq "
+            "FROM session_events WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        max_seq = int(row["last_seq"]) if row is not None else 0
+        if max_seq <= summary.last_seq:
+            return False
+        rows = self._connection.execute(
+            "SELECT * FROM session_events "
+            "WHERE session_id = ? AND seq > ? ORDER BY seq",
+            (session_id, summary.last_seq),
+        ).fetchall()
+        return summary.feed([self._event_from_row(r) for r in rows])
+
+    def _remember_summary_locked(
+        self, session_id: str, summary: SessionSummary
+    ) -> None:
+        self._summary_cache[session_id] = summary
+        self._summary_cache.move_to_end(session_id)
+        while len(self._summary_cache) > _SUMMARY_CACHE_LIMIT:
+            self._summary_cache.popitem(last=False)
 
     def _has_meta_table_locked(self) -> bool:
         return (
@@ -564,6 +638,7 @@ class SQLiteEventStore:
                     raise InvariantViolation(
                         "Event ID reused with different content"
                     )
+                summary, dirty = self._summary_locked(session_id)
                 committed = []
                 rows: list[tuple[object, ...]] = []
                 occurred_at = utc_now()
@@ -603,9 +678,8 @@ class SQLiteEventStore:
                     """,
                     rows,
                 )
-                summary = self._load_summary_locked(session_id)
-                summary.feed(committed)
-                self._save_summary_locked(session_id, summary)
+                if summary.feed(committed) or dirty:
+                    self._save_summary_locked(session_id, summary)
                 return committed
 
     def _read_rows_locked(
@@ -676,7 +750,7 @@ class SQLiteEventStore:
             self._ensure_active_locked(session_id)
             if summary.open_turns:
                 return None
-            return summary, self._load_surface_locked(session_id)
+            return summary.copy(), self._load_surface_locked(session_id)
 
     @offload
     def load_turn_range(
